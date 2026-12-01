@@ -1,8 +1,9 @@
 import { useState } from 'react';
 import { Link2, Pause, Play, Plus, Smartphone, Trash2 } from 'lucide-react';
 import { connectIntegration, updateIntegrationStatus } from '../services/automationApi';
+import { normalizeApiBase } from '../services/api';
 
-const API_BASE = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:3001').replace(/\/+$/, '');
+const API_BASE = normalizeApiBase();
 
 export default function IntegrationsPage({ automationState, onRefresh }) {
   const [sourceType, setSourceType] = useState('url_watcher');

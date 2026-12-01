@@ -1,4 +1,20 @@
-const API_BASE = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:3001').replace(/\/+$/, '');
+/**
+ * Normalizes an API base URL by stripping trailing slashes and any trailing /api segment
+ * so callers appending `/api/...` never produce `/api/api/...`.
+ */
+export function normalizeApiBase(rawBase = import.meta?.env?.VITE_API_BASE_URL) {
+  return String(rawBase || 'http://localhost:3001')
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\/api$/i, '');
+}
+
+export function buildApiUrl(path, rawBase) {
+  const normalizedPath = String(path || '').startsWith('/') ? path : `/${path}`;
+  return `${normalizeApiBase(rawBase)}${normalizedPath}`;
+}
+
+const API_BASE = normalizeApiBase();
 
 export async function fetchHealth() {
   const res = await fetch(`${API_BASE}/api/health`);

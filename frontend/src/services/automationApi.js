@@ -1,4 +1,6 @@
-const API_BASE = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:3001').replace(/\/+$/, '');
+import { normalizeApiBase } from './api.js';
+
+const API_BASE = normalizeApiBase();
 const WORKSPACE_TOKEN_KEY = 'safora_workspace_token_v1';
 
 export function getStoredWorkspaceToken() {
