@@ -2,7 +2,9 @@
  * Normalizes an API base URL by stripping trailing slashes and any trailing /api segment
  * so callers appending `/api/...` never produce `/api/api/...`.
  */
-export function normalizeApiBase(rawBase = import.meta?.env?.VITE_API_BASE_URL) {
+export function normalizeApiBase(
+  rawBase = typeof import.meta.env !== 'undefined' ? import.meta.env.VITE_API_BASE_URL : undefined
+) {
   return String(rawBase || 'http://localhost:3001')
     .trim()
     .replace(/\/+$/, '')
