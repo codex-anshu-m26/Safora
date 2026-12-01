@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Database, Lock, Settings, ShieldCheck, Trash2 } from 'lucide-react';
 import {
   createDatabaseBackup,
@@ -14,34 +14,59 @@ export default function SettingsPage({ automationState, onRefresh, onWorkspaceCh
 
   const [retention, setRetention] = useState(workspace?.retention_days || 30);
   const [newLabel, setNewLabel] = useState('');
-  const [msg, setMsg] = useState('');
+  const [msg, setMsg] = useState(null);
+
+  useEffect(() => {
+    if (workspace?.retention_days) {
+      setRetention(workspace.retention_days);
+    }
+  }, [workspace?.retention_days]);
 
   async function handleRetentionSave(e) {
     e.preventDefault();
-    await updateRetentionDays(Number(retention));
-    setMsg(`Retention updated to ${retention} days.`);
-    await onRefresh?.();
+    try {
+      await updateRetentionDays(Number(retention));
+      setMsg({ type: 'info', text: `Retention updated to ${retention} days.` });
+      await onRefresh?.();
+    } catch (err) {
+      setMsg({ type: 'error', text: err.message });
+    }
   }
 
   async function handlePrune() {
-    const res = await pruneExpiredWorkspaceData();
-    setMsg(`Pruned ${res.prunedEvents} expired event(s).`);
-    await onRefresh?.();
+    try {
+      const res = await pruneExpiredWorkspaceData();
+      setMsg({ type: 'info', text: `Pruned ${res.prunedEvents} expired event(s).` });
+      await onRefresh?.();
+    } catch (err) {
+      setMsg({ type: 'error', text: err.message });
+    }
   }
 
   async function handleBackup() {
-    const res = await createDatabaseBackup();
-    setMsg(`Created SQLite backup "${res.filename}" (${res.sizeBytes} bytes).`);
-    await onRefresh?.();
+    try {
+      const res = await createDatabaseBackup();
+      setMsg({
+        type: 'info',
+        text: `Created SQLite backup "${res.filename}" (${res.sizeBytes} bytes).`,
+      });
+      await onRefresh?.();
+    } catch (err) {
+      setMsg({ type: 'error', text: err.message });
+    }
   }
 
   async function handleNewWorkspace(e) {
     e.preventDefault();
     if (!newLabel.trim()) return;
-    await createNewWorkspace(newLabel.trim());
-    setNewLabel('');
-    setMsg('Created and switched to a fresh isolated workspace.');
-    await onWorkspaceChanged?.();
+    try {
+      await createNewWorkspace(newLabel.trim());
+      setNewLabel('');
+      setMsg({ type: 'info', text: 'Created and switched to a fresh isolated workspace.' });
+      await onWorkspaceChanged?.();
+    } catch (err) {
+      setMsg({ type: 'error', text: err.message });
+    }
   }
 
   return (
@@ -58,8 +83,14 @@ export default function SettingsPage({ automationState, onRefresh, onWorkspaceCh
       </div>
 
       {msg && (
-        <div className="rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-4 py-2 text-xs text-cyan-200">
-          {msg}
+        <div
+          className={`rounded-lg border px-4 py-2 text-xs ${
+            msg.type === 'error'
+              ? 'border-rose-500/40 bg-rose-500/10 text-rose-200'
+              : 'border-cyan-500/40 bg-cyan-500/10 text-cyan-200'
+          }`}
+        >
+          {msg.text}
         </div>
       )}
 

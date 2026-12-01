@@ -17,6 +17,7 @@ export default function ThreatsInvestigationsPage({ mode = 'threats', automation
   const [riskFilter, setRiskFilter] = useState('all');
   const [selectedDetail, setSelectedDetail] = useState(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
+  const [actionError, setActionError] = useState('');
 
   const investigations = (automationState?.investigations || []).filter(
     (inv) => riskFilter === 'all' || inv.riskClassification === riskFilter
@@ -24,22 +25,30 @@ export default function ThreatsInvestigationsPage({ mode = 'threats', automation
 
   async function handleInspect(id) {
     setLoadingDetail(true);
+    setActionError('');
     try {
       const detail = await fetchInvestigationDetail(id);
       setSelectedDetail(detail);
+    } catch (err) {
+      setActionError(err.message);
     } finally {
       setLoadingDetail(false);
     }
   }
 
   async function handleThreatStatusChange(id, threatStatus) {
-    await updateThreatStatus(id, threatStatus);
-    await onRefresh?.();
-    if (selectedDetail?.investigation?.id === id) {
-      setSelectedDetail((prev) => ({
-        ...prev,
-        investigation: { ...prev.investigation, threatStatus },
-      }));
+    setActionError('');
+    try {
+      await updateThreatStatus(id, threatStatus);
+      await onRefresh?.();
+      if (selectedDetail?.investigation?.id === id) {
+        setSelectedDetail((prev) => ({
+          ...prev,
+          investigation: { ...prev.investigation, threatStatus },
+        }));
+      }
+    } catch (err) {
+      setActionError(err.message);
     }
   }
 
@@ -74,6 +83,12 @@ export default function ThreatsInvestigationsPage({ mode = 'threats', automation
           <option value="low">Low</option>
         </select>
       </div>
+
+      {actionError && (
+        <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-2 text-xs text-rose-200">
+          {actionError}
+        </div>
+      )}
 
       {investigations.length === 0 ? (
         <div className="rounded-xl border border-dashed border-slate-800 bg-[#091227] p-10 text-center text-xs text-slate-400">

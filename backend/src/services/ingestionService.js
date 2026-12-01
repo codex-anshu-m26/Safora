@@ -55,19 +55,34 @@ export function validateSafeExternalUrl(rawUrl) {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     return { valid: false, error: 'Only http:// and https:// URLs are permitted.' };
   }
-  const host = parsed.hostname.toLowerCase();
+  if (parsed.username || parsed.password) {
+    return { valid: false, error: 'URLs with embedded credentials are not permitted.' };
+  }
+  const rawHost = parsed.hostname.toLowerCase();
+  const host = rawHost.replace(/^\[|\]$/g, '');
   if (
     host === 'localhost' ||
-    host === '127.0.0.1' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host === '::' ||
     host === '::1' ||
+    host.startsWith('::ffff:') ||
+    host.startsWith('fe80:') ||
+    host.startsWith('fc') ||
+    host.startsWith('fd') ||
+    host.startsWith('0.') ||
+    host === '0.0.0.0' ||
+    host.startsWith('127.') ||
     host.startsWith('10.') ||
+    host.startsWith('169.254.') ||
     host.startsWith('192.168.') ||
-    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
-    host.endsWith('.local')
+    /^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
   ) {
-    return { valid: false, error: 'Private, loopback, or local-network URLs are blocked.' };
+    return { valid: false, error: 'Private, loopback, metadata, or local-network URLs are blocked.' };
   }
-  return { valid: true, normalizedUrl: parsed.toString(), hostname: host };
+  return { valid: true, normalizedUrl: parsed.toString(), hostname: rawHost };
 }
 
 export class IngestionService {

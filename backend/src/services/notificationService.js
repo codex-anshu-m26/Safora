@@ -146,6 +146,7 @@ export class NotificationService {
         const res = await fetchFn(webhookUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(10000),
           body: JSON.stringify({
             notificationId: row.notification_id,
             userId: row.user_id,

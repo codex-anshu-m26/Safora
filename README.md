@@ -126,10 +126,14 @@ Covers:
 - **Case E**: Guardian `REQUEST_REVISION` return handoff, agent revision, and round-2 `APPROVE`, plus bounded 2-round stop
 - **Tool Allowlist & Express API**: Unapproved tool rejection, `/api/health`, validation `400`, missing-key `503`, and `/api/analyze?sync=true`
 
-## Deployment
+## Deployment & Email Notification Setup
 
-- **Backend (Render)**: Configured via `render.yaml` (`rootDir: backend`, `npm install`, `npm start`, `healthCheckPath: /api/health`). Set `GEMINI_API_KEY` and `CORS_ORIGIN` (your Vercel URL) in Render environment variables.
+- **Backend (Render)**: Configured via `render.yaml` (`rootDir: backend`, `npm install`, `npm start`, `healthCheckPath: /api/health`, Node `>=22.5.0`). Set `GEMINI_API_KEY` and `CORS_ORIGIN` (your Vercel URL) in Render environment variables.
+  - **Free-Tier Limitations**: Render free web services sleep after inactivity (pausing embedded background workers/schedules) and use an ephemeral filesystem (SQLite `backend/data/safora.db` resets on redeploy unless `SAFORA_DB_PATH` points to a persistent disk or PostgreSQL is attached).
 - **Frontend (Vercel)**: Deploy `frontend/` with `frontend/vercel.json` SPA rewrites and set `VITE_API_BASE_URL` to your Render backend URL.
+- **Email Notifications (Optional)**: SAFORA never sends unsolicited or fabricated emails. When `EMAIL_WEBHOOK_URL` is unset, `email_status` stays `not_configured`. To enable email delivery:
+  1. Set `EMAIL_WEBHOOK_URL` in `backend/.env` (or Render env vars) to an HTTPS endpoint you control (accepting JSON `{ notificationId, userId, type, severity, title, message }`) returning HTTP `2xx`.
+  2. Enable **Email notifications** in the SAFORA Control Center (`PATCH /api/automation/settings` `{ "emailNotificationsEnabled": true }`).
 
 ## Privacy, Persistence & Limitations
 

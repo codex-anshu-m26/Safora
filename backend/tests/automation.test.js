@@ -80,11 +80,75 @@ function invokeApp(app, { method = 'GET', url = '/', body = null, headers = {} }
 const CRITICAL_SCAM_MSG =
   'Congratulations! Selected for work-from-home job earning ₹5,000 daily. Share OTP 491204 and pay ₹799 registration fees today at https://bit.ly/fake-job-pay or call 9876543210.';
 
-test('URL validation blocks unsafe schemes and SSRF private hosts while allowing public HTTPS', () => {
+test('URL validation blocks unsafe schemes, SSRF private/IPv6/metadata hosts, and credentials while allowing public HTTPS', () => {
   assert.equal(validateSafeExternalUrl('javascript:alert(1)').valid, false);
   assert.equal(validateSafeExternalUrl('http://127.0.0.1:3001/admin').valid, false);
+  assert.equal(validateSafeExternalUrl('http://[::1]:3001/admin').valid, false);
+  assert.equal(validateSafeExternalUrl('http://0.0.0.0:3001/').valid, false);
+  assert.equal(validateSafeExternalUrl('http://169.254.169.254/latest/meta-data/').valid, false);
+  assert.equal(validateSafeExternalUrl('http://[fe80::1]/').valid, false);
+  assert.equal(validateSafeExternalUrl('http://[fc00::1]/').valid, false);
+  assert.equal(validateSafeExternalUrl('http://metadata.google.internal/computeMetadata/v1/').valid, false);
   assert.equal(validateSafeExternalUrl('http://192.168.1.10/login').valid, false);
+  assert.equal(validateSafeExternalUrl('https://user:pass@verify-account-example.com/').valid, false);
   assert.equal(validateSafeExternalUrl('https://verify-account-example.com/login').valid, true);
+});
+
+test('Webhook signature verification enforces timing-safe x-webhook-secret and disconnected-source denial', async () => {
+  const { app, worker } = createIsolatedAutomationEnv();
+  const ws = (await invokeApp(app, { method: 'POST', url: '/api/auth/workspace', body: { label: 'Webhook Sec' } })).json();
+  const authHeader = { authorization: `Bearer ${ws.workspaceToken}` };
+
+  const created = await invokeApp(app, {
+    method: 'POST',
+    url: '/api/integrations',
+    headers: authHeader,
+    body: { sourceType: 'webhook_feed', label: 'Signed Webhook' },
+  });
+  assert.equal(created.status, 201);
+  const { source, webhookSecret } = created.json();
+  assert.ok(webhookSecret && webhookSecret.length >= 32);
+
+  // Missing or invalid secret -> 401
+  const noSecret = await invokeApp(app, {
+    method: 'POST',
+    url: `/api/events/webhook/${source.id}`,
+    body: { eventType: 'text', content: 'Test event without secret' },
+  });
+  assert.equal(noSecret.status, 401);
+
+  const badSecret = await invokeApp(app, {
+    method: 'POST',
+    url: `/api/events/webhook/${source.id}`,
+    headers: { 'x-webhook-secret': 'wrong-secret' },
+    body: { eventType: 'text', content: 'Test event with bad secret' },
+  });
+  assert.equal(badSecret.status, 401);
+
+  // Valid secret -> 202 and processed by worker
+  const validHook = await invokeApp(app, {
+    method: 'POST',
+    url: `/api/events/webhook/${source.id}`,
+    headers: { 'x-webhook-secret': webhookSecret },
+    body: { eventType: 'text', content: 'Team sync moved to Room 12.', demoMode: true },
+  });
+  assert.equal(validHook.status, 202);
+  await worker.processDueJobs();
+
+  // Disconnecting source immediately invalidates webhook ingestion -> 401
+  await invokeApp(app, {
+    method: 'PATCH',
+    url: `/api/integrations/${source.id}/status`,
+    headers: authHeader,
+    body: { status: 'disconnected' },
+  });
+  const afterDisconnect = await invokeApp(app, {
+    method: 'POST',
+    url: `/api/events/webhook/${source.id}`,
+    headers: { 'x-webhook-secret': webhookSecret },
+    body: { eventType: 'text', content: 'Should be rejected after disconnect' },
+  });
+  assert.equal(afterDisconnect.status, 401);
 });
 
 test('End-to-end automated ingestion, PII redaction, duplicate prevention, 3-agent run, policy & approval workflow', async () => {

@@ -828,7 +828,14 @@ export class BackgroundJobWorker {
 
         if (src.source_type === 'api_integration') {
           try {
-            const resp = await fetch(cfg.targetUrl, { method: 'GET' });
+            const resp = await fetch(cfg.targetUrl, {
+              method: 'GET',
+              redirect: 'manual',
+              signal: AbortSignal.timeout(8000),
+            });
+            if (resp.status >= 300 && resp.status < 400) {
+              throw new Error(`Blocked HTTP redirect (${resp.status}) on external feed.`);
+            }
             if (!resp.ok) {
               throw new Error(`HTTP ${resp.status}`);
             }
