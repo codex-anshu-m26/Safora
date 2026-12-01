@@ -1,0 +1,13 @@
+{
+  "name": "safora-root",
+  "version": "1.0.0",
+  "private": true,
+  "description": "SAFORA — AI-powered Digital Trust & Safety Multi-Agent Assistant",
+  "scripts": {
+    "dev:backend": "npm --prefix backend run dev",
+    "dev:frontend": "npm --prefix frontend run dev",
+    "build:frontend": "npm --prefix frontend run build",
+    "start:backend": "npm --prefix backend run start",
+    "test:backend": "npm --prefix backend test"
+  }
+}

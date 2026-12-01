@@ -1,0 +1,49 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+frontend/dist/
+build/
+coverage/
+
+# Real environment & local override files (keep .env.example)
+.env
+.env.*
+backend/.env
+frontend/.env
+*.local
+!.env.example
+
+# SQLite databases & backups
+backend/data/
+backups/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.bak
+
+# Logs & temporary files
+*.log
+logs/
+*.tmp
+*.temp
+tmp/
+.cache/
+
+# Private credentials, keys & certificates
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+credentials.json
+service-account*.json
+.secrets/
+
+# OS metadata
+.DS_Store
