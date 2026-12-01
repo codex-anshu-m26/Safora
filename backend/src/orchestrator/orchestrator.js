@@ -301,14 +301,20 @@ export class AnalysisOrchestrator {
     return codes.has(err.code) || err.transient === true;
   }
 
-  async _runAgentWithRetry(job, agentKey, fn, { maxRetries = MAX_AGENT_RETRIES } = {}) {
+  async _runAgentWithRetry(
+    job,
+    agentKey,
+    fn,
+    { maxRetries = MAX_AGENT_RETRIES, geminiClient = null } = {}
+  ) {
     let lastError = null;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       try {
         return await fn();
       } catch (err) {
         lastError = err;
-        if (attempt < maxRetries && this._isTransientError(err)) {
+        const circuitOpen = geminiClient?.getStatus?.()?.circuitState === 'open';
+        if (!circuitOpen && attempt < maxRetries && this._isTransientError(err)) {
           this._setAgentState(job, agentKey, {
             status: 'running',
             activity: `Transient error (${err.code || 'retryable'}); retrying attempt ${
@@ -426,14 +432,18 @@ export class AnalysisOrchestrator {
         });
 
         try {
-          const detRes = await this._runAgentWithRetry(job, 'detective', () =>
-            agents.detective({
-              message,
-              mode,
-              workspaceId,
-              dedupKey: `${eventId}:detective:init`,
-              geminiClient,
-            })
+          const detRes = await this._runAgentWithRetry(
+            job,
+            'detective',
+            () =>
+              agents.detective({
+                message,
+                mode,
+                workspaceId,
+                dedupKey: `${eventId}:detective:init`,
+                geminiClient,
+              }),
+            { geminiClient }
           );
           detectiveOutput = detRes.data;
           this._setAgentState(job, 'detective', {
@@ -600,17 +610,21 @@ export class AnalysisOrchestrator {
         });
 
         try {
-          const evRes = await this._runAgentWithRetry(job, 'evidence', () =>
-            agents.evidence({
-              message,
-              detectiveOutput,
-              signalToolOutput,
-              guidanceToolOutput,
-              mode,
-              workspaceId,
-              dedupKey: `${eventId}:evidence:init`,
-              geminiClient,
-            })
+          const evRes = await this._runAgentWithRetry(
+            job,
+            'evidence',
+            () =>
+              agents.evidence({
+                message,
+                detectiveOutput,
+                signalToolOutput,
+                guidanceToolOutput,
+                mode,
+                workspaceId,
+                dedupKey: `${eventId}:evidence:init`,
+                geminiClient,
+              }),
+            { geminiClient }
           );
           evidenceOutput = evRes.data;
           this._setAgentState(job, 'evidence', {
@@ -677,19 +691,23 @@ export class AnalysisOrchestrator {
                 : 'Submit revised findings for second Guardian audit.',
           });
 
-          const guardRes = await this._runAgentWithRetry(job, 'guardian', () =>
-            agents.guardian({
-              message,
-              detectiveOutput,
-              evidenceOutput,
-              signalToolOutput,
-              guidanceToolOutput,
-              round,
-              mode,
-              workspaceId,
-              dedupKey: `${eventId}:guardian:r${round}`,
-              geminiClient,
-            })
+          const guardRes = await this._runAgentWithRetry(
+            job,
+            'guardian',
+            () =>
+              agents.guardian({
+                message,
+                detectiveOutput,
+                evidenceOutput,
+                signalToolOutput,
+                guidanceToolOutput,
+                round,
+                mode,
+                workspaceId,
+                dedupKey: `${eventId}:guardian:r${round}`,
+                geminiClient,
+              }),
+            { geminiClient }
           );
           guardianOutput = guardRes.data;
 
@@ -737,15 +755,19 @@ export class AnalysisOrchestrator {
                 status: 'running',
                 activity: 'Revising findings based on Guardian critique...',
               });
-              const revDet = await this._runAgentWithRetry(job, 'detective', () =>
-                agents.detective({
-                  message,
-                  mode,
-                  revisionFeedback: feedback,
-                  workspaceId,
-                  dedupKey: `${eventId}:detective:rev${round}`,
-                  geminiClient,
-                })
+              const revDet = await this._runAgentWithRetry(
+                job,
+                'detective',
+                () =>
+                  agents.detective({
+                    message,
+                    mode,
+                    revisionFeedback: feedback,
+                    workspaceId,
+                    dedupKey: `${eventId}:detective:rev${round}`,
+                    geminiClient,
+                  }),
+                { geminiClient }
               );
               detectiveOutput = revDet.data;
               this._setAgentState(job, 'detective', {
@@ -766,18 +788,22 @@ export class AnalysisOrchestrator {
                 status: 'running',
                 activity: 'Re-verifying revised Detective findings...',
               });
-              const revEv = await this._runAgentWithRetry(job, 'evidence', () =>
-                agents.evidence({
-                  message,
-                  detectiveOutput,
-                  signalToolOutput,
-                  guidanceToolOutput,
-                  mode,
-                  revisionFeedback: feedback,
-                  workspaceId,
-                  dedupKey: `${eventId}:evidence:rev${round}`,
-                  geminiClient,
-                })
+              const revEv = await this._runAgentWithRetry(
+                job,
+                'evidence',
+                () =>
+                  agents.evidence({
+                    message,
+                    detectiveOutput,
+                    signalToolOutput,
+                    guidanceToolOutput,
+                    mode,
+                    revisionFeedback: feedback,
+                    workspaceId,
+                    dedupKey: `${eventId}:evidence:rev${round}`,
+                    geminiClient,
+                  }),
+                { geminiClient }
               );
               evidenceOutput = revEv.data;
               this._setAgentState(job, 'evidence', {
@@ -790,18 +816,22 @@ export class AnalysisOrchestrator {
                 status: 'running',
                 activity: 'Revising evidence report based on Guardian critique...',
               });
-              const revEv = await this._runAgentWithRetry(job, 'evidence', () =>
-                agents.evidence({
-                  message,
-                  detectiveOutput,
-                  signalToolOutput,
-                  guidanceToolOutput,
-                  mode,
-                  revisionFeedback: feedback,
-                  workspaceId,
-                  dedupKey: `${eventId}:evidence:rev${round}`,
-                  geminiClient,
-                })
+              const revEv = await this._runAgentWithRetry(
+                job,
+                'evidence',
+                () =>
+                  agents.evidence({
+                    message,
+                    detectiveOutput,
+                    signalToolOutput,
+                    guidanceToolOutput,
+                    mode,
+                    revisionFeedback: feedback,
+                    workspaceId,
+                    dedupKey: `${eventId}:evidence:rev${round}`,
+                    geminiClient,
+                  }),
+                { geminiClient }
               );
               evidenceOutput = revEv.data;
               this._setAgentState(job, 'evidence', {

@@ -17,3 +17,23 @@ services:
         value: gemini-3-flash-preview
       - key: CORS_ORIGIN
         sync: false
+      - key: RUN_EMBEDDED_WORKER
+        value: "true"
+      - key: AGENT_TIMEOUT_MS
+        value: "25000"
+      - key: GEMINI_MAX_CONCURRENT
+        value: "2"
+      - key: GEMINI_MIN_DELAY_MS
+        value: "1200"
+      - key: GEMINI_MAX_RETRIES
+        value: "2"
+      - key: GEMINI_WORKSPACE_RPM_LIMIT
+        value: "12"
+      - key: GEMINI_CIRCUIT_FAILURE_THRESHOLD
+        value: "3"
+      - key: GEMINI_CIRCUIT_COOLDOWN_MS
+        value: "60000"
+      - key: MAX_CONCURRENT_INVESTIGATIONS
+        value: "3"
+      - key: MAX_CIRCUIT_DEFERRALS
+        value: "4"

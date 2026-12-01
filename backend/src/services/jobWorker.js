@@ -30,6 +30,7 @@ export class BackgroundJobWorker {
     defaultJobTimeoutMs = 45000,
     maxConcurrentPerUser = 2,
     maxConcurrentInvestigations = Number(process.env.MAX_CONCURRENT_INVESTIGATIONS || 3),
+    maxCircuitDeferrals = Number(process.env.MAX_CIRCUIT_DEFERRALS || 4),
   } = {}) {
     this.db = db;
     this.orch = orch;
@@ -47,6 +48,7 @@ export class BackgroundJobWorker {
     this.defaultJobTimeoutMs = defaultJobTimeoutMs;
     this.maxConcurrentPerUser = maxConcurrentPerUser;
     this.maxConcurrentInvestigations = Math.max(1, Number(maxConcurrentInvestigations) || 3);
+    this.maxCircuitDeferrals = Math.max(0, Number(maxCircuitDeferrals) || 0);
 
     this.startedAt = new Date().toISOString();
     this.processedTotal = 0;
@@ -408,6 +410,7 @@ export class BackgroundJobWorker {
       const gemini = getGeminiConfig();
       const useDemo = Boolean(payload.demoMode) || (!gemini.isConfigured && !agentOverrides?.detective);
       const resumeState = jobRow.checkpoint_json ? JSON.parse(jobRow.checkpoint_json) : null;
+      const prevCircuitDeferrals = Number(resumeState?.circuitDeferrals || 0);
 
       const scanJob = this.orch.createJob({
         message: payload.message,
@@ -426,13 +429,24 @@ export class BackgroundJobWorker {
       });
 
       if (completedScan?.recoverableProviderFailure) {
-        const savedCheckpoint = completedScan.checkpointState
-          ? JSON.stringify(completedScan.checkpointState)
-          : jobRow.checkpoint_json || null;
         const isCircuitDeferred = completedScan.providerErrorCode === 'GEMINI_CIRCUIT_OPEN';
         const maxAttempts = Number(jobRow.max_attempts || 3);
+        const nextCircuitDeferrals = isCircuitDeferred
+          ? prevCircuitDeferrals + 1
+          : prevCircuitDeferrals;
 
-        if (isCircuitDeferred || nextAttempt < maxAttempts) {
+        const canDeferCircuit =
+          isCircuitDeferred &&
+          maxAttempts > 1 &&
+          nextCircuitDeferrals <= this.maxCircuitDeferrals;
+        const canRetryAttempt = !isCircuitDeferred && nextAttempt < maxAttempts;
+
+        if (canDeferCircuit || canRetryAttempt) {
+          const checkpointObj = {
+            ...(completedScan.checkpointState || resumeState || {}),
+            circuitDeferrals: nextCircuitDeferrals,
+          };
+          const savedCheckpoint = JSON.stringify(checkpointObj);
           const providerNextRetryMs = this.geminiClient?.getStatus?.()?.nextRetryAt
             ? new Date(this.geminiClient.getStatus().nextRetryAt).getTime()
             : 0;
@@ -470,6 +484,7 @@ export class BackgroundJobWorker {
             outcome: 'retrying',
             details: {
               attempt: recordedAttempts,
+              circuitDeferrals: nextCircuitDeferrals,
               nextRunAt,
               errorCode: completedScan.providerErrorCode,
               error: completedScan.error,
@@ -480,13 +495,14 @@ export class BackgroundJobWorker {
             jobId: jobRow.id,
             status: 'retrying',
             attempts: recordedAttempts,
+            circuitDeferrals: nextCircuitDeferrals,
             nextRunAt,
             error: completedScan.error,
           });
           return;
         }
 
-        // Retries exhausted on provider outage -> safe deterministic fallback (never fabricate AI outputs)
+        // Retries or circuit deferrals exhausted -> safe deterministic fallback (never fabricate AI outputs)
         completedScan = await this.orch.buildDeterministicFallbackScan({
           message: payload.message,
           source: payload.sourceType || 'manual',

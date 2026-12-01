@@ -576,3 +576,155 @@ test('Phase 3: Worker enforces configurable maximum concurrent investigations li
     else process.env.GEMINI_API_KEY = prevKey;
   }
 });
+
+test('Phase 3 regression: Orchestrator skips immediate agent retry when circuit breaker is already open', async () => {
+  const prevKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = 'test-mock-key';
+  try {
+    let fetchCalls = 0;
+    const client = new GeminiClientManager({
+      maxRetries: 0,
+      minDelayMs: 0,
+      circuitFailureThreshold: 1,
+      circuitCooldownMs: 60000,
+      sleepFn: async () => {},
+      fetchFn: async () => {
+        fetchCalls++;
+        return makeGeminiErrorResponse(503, { error: { message: 'Service Unavailable' } });
+      },
+    });
+    const orch = new AnalysisOrchestrator();
+    const created = orch.createJob({
+      message: 'Urgent! Share OTP 112233 and pay ₹500 today.',
+      demoMode: false,
+    });
+
+    const result = await orch.runJob(created.id, {
+      geminiClient: client,
+      deferOnProviderFailure: true,
+    });
+
+    assert.equal(fetchCalls, 1);
+    assert.equal(client.getStatus().circuitState, 'open');
+    assert.equal(result.recoverableProviderFailure, true);
+    assert.equal(result.providerErrorCode, 'GEMINI_SERVICE_ERROR');
+  } finally {
+    if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevKey;
+  }
+});
+
+test('Phase 3 regression: Repeated circuit deferrals pause without burning attempts and fall back safely upon deferral exhaustion + prevent duplicates', async () => {
+  const prevKey = process.env.GEMINI_API_KEY;
+  process.env.GEMINI_API_KEY = 'test-mock-key';
+  try {
+    let fakeNow = 100000;
+    const env = createTestEnv(
+      {
+        nowFn: () => fakeNow,
+        sleepFn: async () => {},
+        minDelayMs: 0,
+        maxRetries: 0,
+        circuitCooldownMs: 60000,
+        circuitFailureThreshold: 1,
+        fetchFn: async () =>
+          makeGeminiErrorResponse(503, { error: { message: 'Prolonged outage' } }),
+      },
+      { maxConcurrentInvestigations: 2, maxCircuitDeferrals: 2 }
+    );
+
+    const { workspace } = env.auth.createWorkspace({ label: 'Circuit Deferral Exhaustion WS' });
+    // Pre-open the circuit breaker (simulating an ongoing provider outage)
+    await assert.rejects(() =>
+      env.gemini.callStructured({
+        systemInstruction: 'sys',
+        userPrompt: 'usr',
+        schema: DetectiveOutputSchema,
+        workspaceId: workspace.id,
+      })
+    );
+    assert.equal(env.gemini.getStatus().circuitState, 'open');
+
+    const ing = env.ingestion.ingestEvent(workspace.id, {
+      eventType: 'text',
+      content: 'Urgent! Pay ₹799 fee today and share OTP 445566.',
+      demoMode: false,
+    });
+
+    // Deferral 1: circuit open, does not burn retry attempt
+    await env.worker.processDueJobs();
+    let jobRow = env.db.prepare('SELECT status, attempts, checkpoint_json FROM background_jobs WHERE id = ?').get(ing.jobId);
+    assert.equal(jobRow.status, 'retrying');
+    assert.equal(jobRow.attempts, 0);
+    assert.equal(JSON.parse(jobRow.checkpoint_json).circuitDeferrals, 1);
+
+    // Deferral 2: still within maxCircuitDeferrals (2), still does not burn attempt
+    env.db.prepare('UPDATE background_jobs SET next_run_at = ? WHERE id = ?').run(
+      new Date(Date.now() - 1000).toISOString(),
+      ing.jobId
+    );
+    await env.worker.processDueJobs();
+    jobRow = env.db.prepare('SELECT status, attempts, checkpoint_json FROM background_jobs WHERE id = ?').get(ing.jobId);
+    assert.equal(jobRow.status, 'retrying');
+    assert.equal(jobRow.attempts, 0);
+    assert.equal(JSON.parse(jobRow.checkpoint_json).circuitDeferrals, 2);
+
+    // Deferral 3 exceeds maxCircuitDeferrals (2) -> triggers safe deterministic fallback!
+    env.db.prepare('UPDATE background_jobs SET next_run_at = ? WHERE id = ?').run(
+      new Date(Date.now() - 1000).toISOString(),
+      ing.jobId
+    );
+    await env.worker.processDueJobs();
+    jobRow = env.db.prepare('SELECT status, checkpoint_json FROM background_jobs WHERE id = ?').get(ing.jobId);
+    assert.equal(jobRow.status, 'completed');
+    assert.equal(jobRow.checkpoint_json, null);
+
+    const invs = env.db
+      .prepare('SELECT id, status, concern_level, confidence_score FROM investigations WHERE event_id = ?')
+      .all(ing.event.id);
+    assert.equal(invs.length, 1);
+    assert.equal(invs[0].status, 'incomplete');
+    assert.equal(invs[0].concern_level, 'INCONCLUSIVE');
+    assert.equal(invs[0].confidence_score, 0);
+
+    const actionsBeforeDup = env.db
+      .prepare('SELECT COUNT(*) as cnt FROM action_executions WHERE user_id = ?')
+      .get(workspace.id).cnt;
+    const approvalsBeforeDup = env.db
+      .prepare(`SELECT status FROM approvals WHERE investigation_id = ?`)
+      .all(invs[0].id);
+    assert.ok(approvalsBeforeDup.length >= 1);
+    assert.ok(approvalsBeforeDup.every((a) => a.status === 'pending'));
+
+    // Duplicate background job for the same event must NOT create duplicate investigations or actions
+    const nowIso = new Date().toISOString();
+    env.db
+      .prepare(
+        `INSERT INTO background_jobs
+         (id, user_id, event_id, scan_id, job_type, status, attempts, max_attempts, next_run_at, last_error, idempotency_key, payload_json, created_at, updated_at)
+         VALUES ('dup-job-1', ?, ?, NULL, 'ingestion_analysis', 'queued', 0, 3, ?, NULL, 'dup-idemp-key', ?, ?, ?)`
+      )
+      .run(
+        workspace.id,
+        ing.event.id,
+        new Date(Date.now() - 1000).toISOString(),
+        JSON.stringify({ message: 'Urgent! Pay ₹799 fee today and share OTP 445566.', sourceType: 'manual' }),
+        nowIso,
+        nowIso
+      );
+
+    await env.worker.processDueJobs();
+    const invsAfterDup = env.db
+      .prepare('SELECT COUNT(*) as cnt FROM investigations WHERE event_id = ?')
+      .get(ing.event.id).cnt;
+    const actionsAfterDup = env.db
+      .prepare('SELECT COUNT(*) as cnt FROM action_executions WHERE user_id = ?')
+      .get(workspace.id).cnt;
+    assert.equal(invsAfterDup, 1);
+    assert.equal(actionsAfterDup, actionsBeforeDup);
+    env.db.close();
+  } finally {
+    if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevKey;
+  }
+});
