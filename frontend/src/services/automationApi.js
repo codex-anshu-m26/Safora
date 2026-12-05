@@ -109,6 +109,9 @@ export const markNotificationRead = (id) =>
 export const markAllNotificationsRead = () =>
   apiRequest('/api/notifications/read-all', { method: 'POST' });
 
+export const sendTestNotificationEmail = () =>
+  apiRequest('/api/notifications/test-email', { method: 'POST' });
+
 export const updateRetentionDays = (retentionDays) =>
   apiRequest('/api/auth/retention', { method: 'PATCH', body: { retentionDays } });
 

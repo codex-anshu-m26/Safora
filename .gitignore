@@ -34,6 +34,10 @@ logs/
 *.temp
 tmp/
 .cache/
+test-results/
+playwright-report/
+frontend/test-results/
+frontend/playwright-report/
 
 # Private credentials, keys & certificates
 *.pem

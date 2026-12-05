@@ -18,6 +18,7 @@ import { StepStatusBadge } from '../components/ConcernBadge';
 import {
   decideApproval,
   retryDeadLetterJob,
+  sendTestNotificationEmail,
   triggerMonitoringTick,
   updateAutomationSettings,
 } from '../services/automationApi';
@@ -91,6 +92,20 @@ export default function AutomationControlPage({ automationState, onRefresh }) {
       const res = await triggerMonitoringTick();
       setStatusMsg(`Scheduled monitoring check completed (${res.enqueued} job(s) enqueued).`);
       await onRefresh?.();
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleSendTestEmail() {
+    setSaving(true);
+    setStatusMsg('');
+    try {
+      const res = await sendTestNotificationEmail();
+      setStatusMsg(`Test email sent via ${res.provider} (${res.emailStatus}).`);
+      await onRefresh?.();
+    } catch (err) {
+      setStatusMsg(err.message);
     } finally {
       setSaving(false);
     }
@@ -278,9 +293,25 @@ export default function AutomationControlPage({ automationState, onRefresh }) {
         </section>
 
         <section className="rounded-xl border border-slate-800 bg-[#091227] p-5 space-y-3 text-xs">
-          <div className="flex items-center gap-2">
-            <Bell className="h-4 w-4 text-cyan-300" />
-            <h2 className="text-sm font-semibold text-white">Notification Delivery Status</h2>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Bell className="h-4 w-4 text-cyan-300" />
+              <h2 className="text-sm font-semibold text-white">Notification Delivery Status</h2>
+            </div>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={handleSendTestEmail}
+              className="rounded border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-medium text-cyan-200 hover:bg-cyan-500/20 disabled:opacity-50"
+            >
+              Send Test Email
+            </button>
+          </div>
+          <div className="text-[11px] text-slate-400">
+            Email Provider:{' '}
+            <strong className="text-cyan-300 uppercase">
+              {settings.emailProvider || (settings.emailProviderConfigured ? 'configured' : 'none')}
+            </strong>
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-center">
             <div className="rounded border border-slate-800 bg-[#060d1f] p-2.5">

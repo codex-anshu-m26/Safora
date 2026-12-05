@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { defaultDb } from '../db/database.js';
+import { getDatabaseConfig } from '../db/databaseConfig.js';
 import { orchestrator } from '../orchestrator/orchestrator.js';
 import { executeRegisteredTool } from '../tools/toolRegistry.js';
 import { evaluatePolicy } from './policyEngine.js';
@@ -60,6 +61,33 @@ export class BackgroundJobWorker {
     this.activeEventIds = new Set();
     this.inFlightPromises = new Set();
     this.stopping = false;
+    this.role = 'all';
+    this._isPolling = false;
+    this._isScheduling = false;
+    this.schedulerLockTtlMs = Math.max(5000, Number(process.env.SCHEDULER_LOCK_TTL_MS || 25000));
+    this.staleHeartbeatMs = Math.max(15000, Number(process.env.WORKER_STALE_MS || 60000));
+  }
+
+  tryAcquireSchedulerLock(
+    lockName = 'safora-global-scheduler',
+    ttlMs = this.schedulerLockTtlMs,
+    nowMs = Date.now()
+  ) {
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresIso = new Date(nowMs + Math.max(1000, ttlMs)).toISOString();
+    const res = this.db
+      .prepare(
+        `INSERT INTO scheduler_locks (lock_name, owner_id, acquired_at, expires_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(lock_name) DO UPDATE SET
+           owner_id = excluded.owner_id,
+           acquired_at = excluded.acquired_at,
+           expires_at = excluded.expires_at
+         WHERE scheduler_locks.owner_id = excluded.owner_id
+            OR scheduler_locks.expires_at <= ?`
+      )
+      .run(lockName, this.workerId, nowIso, expiresIso, nowIso);
+    return Number(res?.changes || 0) > 0;
   }
 
   _upsertHeartbeat(status = 'running', lastError = this.lastError) {
@@ -127,15 +155,23 @@ export class BackgroundJobWorker {
     return count;
   }
 
-  start() {
+  start({ role = process.env.WORKER_ROLE || 'all' } = {}) {
+    const normalizedRole = ['worker', 'scheduler', 'all'].includes(role) ? role : 'all';
+    this.role = normalizedRole;
+    const runPoll = normalizedRole === 'all' || normalizedRole === 'worker';
+    const runScheduler = normalizedRole === 'all' || normalizedRole === 'scheduler';
+
     this.stopping = false;
     this.startedAt = new Date().toISOString();
-    this.recoverInterruptedJobs();
+    if (runPoll) {
+      this.recoverInterruptedJobs();
+    }
     this._upsertHeartbeat('running');
 
-    if (!this.pollTimer) {
+    if (runPoll && !this.pollTimer) {
       this.pollTimer = setInterval(() => {
         this._upsertHeartbeat('running');
+        if (this._isPolling) return;
         this.processDueJobs().catch((err) => {
           this.lastError = err?.message || 'Poll error';
           this._upsertHeartbeat('running', this.lastError);
@@ -145,19 +181,26 @@ export class BackgroundJobWorker {
       this.pollTimer.unref?.();
     }
 
-    if (!this.schedulerTimer) {
-      this.schedulerTimer = setInterval(() => {
-        this.runScheduledMonitoringTick().catch((err) => {
+    if (runScheduler && !this.schedulerTimer) {
+      this.schedulerTimer = setInterval(async () => {
+        if (this._isScheduling) return;
+        this._isScheduling = true;
+        try {
+          this._upsertHeartbeat('running');
+          await this.runScheduledMonitoringTick();
+          await this.notifier.processPendingDeliveries().catch(() => {});
+          this.maintenance.pruneExpiredAcrossWorkspaces();
+        } catch (err) {
           this.lastError = err?.message || 'Scheduler error';
           logEvent('error', 'scheduler', 'tick_error', { error: this.lastError });
-        });
-        this.notifier.processPendingDeliveries().catch(() => {});
-        this.maintenance.pruneExpiredAcrossWorkspaces();
+        } finally {
+          this._isScheduling = false;
+        }
       }, this.schedulerIntervalMs);
       this.schedulerTimer.unref?.();
     }
 
-    logEvent('info', 'worker', 'started', { workerId: this.workerId });
+    logEvent('info', 'worker', 'started', { workerId: this.workerId, role: this.role });
   }
 
   async stop(graceMs = 5000) {
@@ -190,19 +233,38 @@ export class BackgroundJobWorker {
 
   getWorkerHealth() {
     const rows = this.db
-      .prepare(`SELECT * FROM worker_heartbeats ORDER BY last_heartbeat_at DESC LIMIT 5`)
+      .prepare(`SELECT * FROM worker_heartbeats ORDER BY last_heartbeat_at DESC LIMIT 10`)
       .all();
+    const schedulerLocks = this.db
+      .prepare(`SELECT * FROM scheduler_locks ORDER BY expires_at DESC LIMIT 5`)
+      .all();
+    const nowMs = Date.now();
+    const staleWorkers = rows.filter(
+      (row) =>
+        row.status === 'running' &&
+        Number.isFinite(Date.parse(row.last_heartbeat_at)) &&
+        nowMs - Date.parse(row.last_heartbeat_at) > this.staleHeartbeatMs
+    );
     return {
       currentWorkerId: this.workerId,
-      embeddedRunning: Boolean(this.pollTimer) && !this.stopping,
+      role: this.role,
+      databaseDriver: getDatabaseConfig().driver,
+      embeddedRunning: Boolean(this.pollTimer || this.schedulerTimer) && !this.stopping,
+      pollRunning: Boolean(this.pollTimer) && !this.stopping,
+      schedulerRunning: Boolean(this.schedulerTimer) && !this.stopping,
       maxConcurrentInvestigations: this.maxConcurrentInvestigations,
+      staleWorkersCount: staleWorkers.length,
+      staleWorkers,
+      schedulerLocks,
       workers: rows,
       provider: this.geminiClient?.getStatus?.() || null,
     };
   }
 
   async processDueJobs(agentOverrides = null) {
-    if (this.stopping) return 0;
+    if (this.stopping || this._isPolling) return 0;
+    this._isPolling = true;
+    try {
 
     this.reclaimExpiredLeases();
     const now = new Date().toISOString();
@@ -264,8 +326,11 @@ export class BackgroundJobWorker {
       batch.push(p);
     }
 
-    await Promise.all(batch);
-    return processed;
+      await Promise.all(batch);
+      return processed;
+    } finally {
+      this._isPolling = false;
+    }
   }
 
   async _runJobWithTimeout(jobRow, nextAttempt, timeoutMs, agentOverrides) {
@@ -794,7 +859,10 @@ export class BackgroundJobWorker {
     return { ok: true, jobId };
   }
 
-  async runScheduledMonitoringTick() {
+  async runScheduledMonitoringTick({ bypassLock = false } = {}) {
+    if (!bypassLock && !this.tryAcquireSchedulerLock()) {
+      return 0;
+    }
     const enabledSettings = this.db
       .prepare(`SELECT * FROM automation_settings WHERE monitoring_enabled = 1`)
       .all();

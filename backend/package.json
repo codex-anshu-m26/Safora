@@ -10,7 +10,9 @@
     "dev": "node --watch src/server.js",
     "start": "node src/server.js",
     "worker": "node src/worker.js",
-    "test": "node --test tests/orchestrator.test.js tests/automation.test.js tests/aiReliability.test.js"
+    "scheduler": "node src/scheduler.js",
+    "migrate:pg": "node scripts/migrate-sqlite-to-postgres.js",
+    "test": "node --test tests/orchestrator.test.js tests/automation.test.js tests/aiReliability.test.js tests/emailAndWorker.test.js tests/postgres.test.js"
   },
   "dependencies": {
     "cors": "^2.8.5",
@@ -18,6 +20,8 @@
     "express": "^4.21.2",
     "express-rate-limit": "^7.5.0",
     "helmet": "^8.0.0",
+    "nodemailer": "^10.6.3",
+    "pg": "^8.23.1",
     "zod": "^3.24.2"
   }
 }

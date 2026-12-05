@@ -106,34 +106,66 @@ npm run dev:frontend
 npm run build:frontend
 ```
 
-## Database, Reliability & Production Migration Path
+## Database, Reliability & PostgreSQL Migration
 
-- **Local & Single-Node Persistence (`node:sqlite`)**: Events, background jobs (with lease/timeout tracking), worker heartbeats, connected sources, investigations, policy decisions, approvals, notification deliveries, and audit logs persist in SQLite (`backend/data/safora.db`, WAL mode + `busy_timeout = 5000`).
-- **Health, Metrics & Backups**: `GET /api/worker/health` runs `PRAGMA integrity_check` and reports worker heartbeats; `GET /api/metrics` exposes queue depth, pre-filter savings, and notification delivery counts; `POST /api/system/backup` creates consistent online snapshots via `VACUUM INTO`.
-- **Production Scaling Migration Path**: SQLite is single-writer and local-disk bound. For multi-instance horizontal scaling or ephemeral cloud containers (such as Render free-tier web services without a persistent disk), migrate the relational store in `backend/src/db/database.js` to **managed PostgreSQL** and back `BackgroundJobWorker` with **Redis / BullMQ** while keeping the `PolicyEngine`, `ResponseExecutor`, and three-agent orchestrator contracts unchanged.
+- **Local & Single-Node Persistence (`node:sqlite`)**: Events, background jobs (with lease/timeout tracking), worker heartbeats, connected sources, investigations, policy decisions, approvals, notification deliveries, distributed `scheduler_locks`, and audit logs persist in SQLite (`backend/data/safora.db`, `busy_timeout = 5000` + WAL mode).
+- **Managed PostgreSQL Support (Neon Free Tier / Supabase)**:
+  - **Recommended Free Provider**: **Neon Postgres** (free tier includes generous serverless Postgres storage/compute without credit card) or **Supabase Postgres**.
+  - **Startup Safety Guard**: When `DB_DRIVER=postgres`, `backend/src/db/databaseConfig.js` refuses to start unless `DATABASE_URL` is set, migrations (`schema_migrations`) are applied, and either migrated workspaces exist (`sqlite_import_verified`) or `SAFORA_ALLOW_EMPTY_PG=true` is explicitly set.
+  - **Non-Destructive Migration Script** (opens SQLite in strict `readOnly: true` mode, preserves local `safora.db`, migrates all 15 tables transactionally, and validates exact row-count parity + zero orphan foreign keys):
+
+```bash
+# 1. Preview source SQLite row counts safely
+npm --prefix backend run migrate:pg -- --dry-run
+
+# 2. Import into PostgreSQL & verify row counts + FK parity (requires DATABASE_URL)
+npm --prefix backend run migrate:pg
+```
+
+- **Health, Metrics & Backups**: `GET /api/worker/health` runs integrity checks and reports worker heartbeats, stale worker counts, process role, database driver, and `scheduler_locks`; `GET /api/metrics` exposes queue depth, pre-filter savings, and notification delivery counts; `POST /api/system/backup` creates consistent online SQLite snapshots via `VACUUM INTO`.
+
+## Always-On Automation Architecture (Web / Worker / Scheduler Split)
+
+SAFORA supports both single-node embedded execution (`RUN_EMBEDDED_WORKER=true`, `WORKER_ROLE=all`) and horizontally separated production services:
+
+| Role | Entrypoint / Env | Responsibility |
+| :--- | :--- | :--- |
+| **Web API** | `npm --prefix backend start` (`RUN_EMBEDDED_WORKER=false`) | Serves REST/SSE endpoints, enqueues jobs, handles approvals without running timers |
+| **Background Worker** | `npm --prefix backend run worker` (`WORKER_ROLE=worker`) | Claims queued/retrying jobs (`FOR UPDATE SKIP LOCKED` on Postgres / atomic lease claim on SQLite) |
+| **Scheduler** | `npm --prefix backend run scheduler` (`WORKER_ROLE=scheduler`) | Acquires distributed `scheduler_locks` before running URL watchers, API polls, email retries, and retention pruning |
+
+### Free vs. Paid 24/7 Hosting Reality
+
+- **Available Without Payment**:
+  - Vercel Hobby (Frontend SPA)
+  - Render Free Web Service (Web API — sleeps after ~15 minutes without inbound traffic; ephemeral local filesystem)
+  - Neon / Supabase Free Tier (Persistent Managed PostgreSQL)
+  - Resend Free Tier / Gmail App-Password SMTP (Email alerts within daily free tier limits)
+- **Requires Paid Plan for True 24/7 Un-Sleeping Execution**:
+  - Dedicated background `type: worker` / `safora-scheduler` services on Render (Render Free does not include always-on background workers), OR a non-sleeping always-on VPS/container/Starter instance so scheduled URL polling continues even when nobody visits the dashboard.
 
 ## Testing
 
 ```bash
-npm run test:backend
+# Backend unit & integration tests (orchestrator, automation, AI reliability, email, PostgreSQL & migration)
+npm --prefix backend test
+
+# Frontend unit tests & build
+npm --prefix frontend run test:unit
+npm --prefix frontend run build
+
+# Playwright end-to-end browser verification (desktop & mobile)
+npm --prefix frontend run test:e2e
 ```
 
-Covers:
-- **Case A**: Suspicious job offer (upfront fee + unrealistic earnings + urgency)
-- **Case B**: Normal class announcement (`LOW CONCERN`, no false positives)
-- **Case C**: Ambiguous message (`INCONCLUSIVE`, missing context identified)
-- **Case D**: Simulated tool failure (graceful handling, trace failure recorded, transparent partial result)
-- **Case E**: Guardian `REQUEST_REVISION` return handoff, agent revision, and round-2 `APPROVE`, plus bounded 2-round stop
-- **Tool Allowlist & Express API**: Unapproved tool rejection, `/api/health`, validation `400`, missing-key `503`, and `/api/analyze?sync=true`
+## Deployment & Production Email Notifications
 
-## Deployment & Email Notification Setup
-
-- **Backend (Render)**: Configured via `render.yaml` (`rootDir: backend`, `npm install`, `npm start`, `healthCheckPath: /api/health`, Node `>=22.5.0`). Set `GEMINI_API_KEY` and `CORS_ORIGIN` (your Vercel URL) in Render environment variables.
-  - **Free-Tier Limitations**: Render free web services sleep after inactivity (pausing embedded background workers/schedules) and use an ephemeral filesystem (SQLite `backend/data/safora.db` resets on redeploy unless `SAFORA_DB_PATH` points to a persistent disk or PostgreSQL is attached).
+- **Backend (Render)**: Configured via `render.yaml` (`rootDir: backend`, `npm install`, `npm start`, `healthCheckPath: /api/health`, Node `>=22.5.0`). Set `GEMINI_API_KEY` and `CORS_ORIGIN` in Render environment variables.
 - **Frontend (Vercel)**: Deploy `frontend/` with `frontend/vercel.json` SPA rewrites and set `VITE_API_BASE_URL` to your Render backend URL.
-- **Email Notifications (Optional)**: SAFORA never sends unsolicited or fabricated emails. When `EMAIL_WEBHOOK_URL` is unset, `email_status` stays `not_configured`. To enable email delivery:
-  1. Set `EMAIL_WEBHOOK_URL` in `backend/.env` (or Render env vars) to an HTTPS endpoint you control (accepting JSON `{ notificationId, userId, type, severity, title, message }`) returning HTTP `2xx`.
-  2. Enable **Email notifications** in the SAFORA Control Center (`PATCH /api/automation/settings` `{ "emailNotificationsEnabled": true }`).
+- **Email Notifications (Resend, SMTP, or Webhook)**:
+  - Precedence: `RESEND_API_KEY` + `EMAIL_FROM` + `EMAIL_TO` -> `SMTP_HOST` + `SMTP_USER` + `SMTP_PASS` + `EMAIL_FROM` + `EMAIL_TO` -> `EMAIL_WEBHOOK_URL` -> `not_configured`.
+  - Duplicate email sends are prevented via `notifications.dedup_key`, `(notification_id, channel)` unique delivery checks, and idempotency keys (`Idempotency-Key` header).
+  - Verify safely with `POST /api/notifications/test-email` (or **Send Test Email** in `/automation`), which returns HTTP `400` cleanly if no email provider is configured without exposing credentials.
 
 ## Privacy, Persistence & Limitations
 

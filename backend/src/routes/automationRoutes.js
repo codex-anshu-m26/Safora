@@ -421,6 +421,11 @@ export function createAutomationRouter({
     return res.json({ markedRead: count });
   });
 
+  router.post('/notifications/test-email', rateLimiter, requireWorkspace, async (req, res) => {
+    const result = await notifier.sendTestEmail(req.workspace.id);
+    return res.status(result.status || (result.ok ? 200 : 400)).json(result);
+  });
+
   router.get('/audit', requireWorkspace, (req, res) => {
     return res.json({ logs: auth.listAuditLogs(req.workspace.id, req.query.limit) });
   });
@@ -552,6 +557,7 @@ export function createAutomationRouter({
       notifications: notifData.notifications,
       unreadNotifications: notifData.unreadCount,
       deliverySummary: notifData.deliverySummary,
+      emailProvider: notifData.emailProvider,
       metrics,
       workerHealth,
       integrity,

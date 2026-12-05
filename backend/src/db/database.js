@@ -12,9 +12,9 @@ export function createDatabase(dbPath = process.env.SAFORA_DB_PATH || DEFAULT_DB
   }
 
   const db = new DatabaseSync(dbPath);
+  db.exec('PRAGMA busy_timeout = 5000;');
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec('PRAGMA foreign_keys = ON;');
-  db.exec('PRAGMA busy_timeout = 5000;');
 
   db.exec(`
     CREATE TABLE IF NOT EXISTS workspaces (
@@ -245,6 +245,13 @@ export function createDatabase(dbPath = process.env.SAFORA_DB_PATH || DEFAULT_DB
       last_success_at TEXT,
       last_error TEXT,
       updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS scheduler_locks (
+      lock_name TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      acquired_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL
     );
   `);
 
