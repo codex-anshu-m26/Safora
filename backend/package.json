@@ -12,7 +12,9 @@
     "worker": "node src/worker.js",
     "scheduler": "node src/scheduler.js",
     "migrate:pg": "node scripts/migrate-sqlite-to-postgres.js",
-    "test": "node --test tests/orchestrator.test.js tests/automation.test.js tests/aiReliability.test.js tests/emailAndWorker.test.js tests/postgres.test.js"
+    "migrate:pg:schema": "node scripts/migrate-postgres-schema.js",
+    "migrate:pg:staging": "node scripts/migrate-sqlite-to-postgres.js --target=staging --dry-run",
+    "test": "node --test --test-concurrency=1 tests/orchestrator.test.js tests/automation.test.js tests/aiReliability.test.js tests/emailAndWorker.test.js tests/postgres.test.js tests/dbFoundation.test.js tests/postgresRuntimeP1.test.js tests/postgresWorkerP2.test.js tests/phaseP3Pipeline.test.js tests/phaseP4Agents.test.js tests/phaseP5Notifications.test.js tests/phaseP6Security.test.js tests/phaseP7Readiness.test.js tests/persistenceDeviceAndScans.test.js"
   },
   "dependencies": {
     "cors": "^2.8.5",
@@ -22,6 +24,6 @@
     "helmet": "^8.0.0",
     "nodemailer": "^10.6.3",
     "pg": "^8.23.1",
-    "zod": "^3.24.2"
+    "zod": "^4.6.7"
   }
 }

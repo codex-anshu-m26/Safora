@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { defaultDb } from '../db/database.js';
-import { getDatabaseConfig } from '../db/databaseConfig.js';
+import { getDatabaseConfig, resolveAsyncDatabase } from '../db/databaseConfig.js';
 import { orchestrator } from '../orchestrator/orchestrator.js';
 import { executeRegisteredTool } from '../tools/toolRegistry.js';
 import { evaluatePolicy } from './policyEngine.js';
@@ -16,7 +15,7 @@ import { logEvent } from '../utils/logger.js';
 
 export class BackgroundJobWorker {
   constructor({
-    db = defaultDb,
+    db = null,
     orch = orchestrator,
     executor = responseExecutor,
     notifier = notificationService,
@@ -27,13 +26,14 @@ export class BackgroundJobWorker {
     workerId = `safora-worker-${process.pid}-${randomUUID().slice(0, 6)}`,
     pollIntervalMs = 1500,
     schedulerIntervalMs = 10000,
+    schedulerLockTtlMs = null,
     baseRetryDelayMs = 2000,
     defaultJobTimeoutMs = 45000,
     maxConcurrentPerUser = 2,
     maxConcurrentInvestigations = Number(process.env.MAX_CONCURRENT_INVESTIGATIONS || 3),
     maxCircuitDeferrals = Number(process.env.MAX_CIRCUIT_DEFERRALS || 4),
   } = {}) {
-    this.db = db;
+    this._explicitDb = db ? resolveAsyncDatabase(db) : null;
     this.orch = orch;
     this.executor = executor;
     this.notifier = notifier;
@@ -41,7 +41,10 @@ export class BackgroundJobWorker {
     this.ingestion = ingestion;
     this.maintenance = maintenance;
     this.geminiClient = gemini;
-    this.geminiClient?.attachDb?.(this.db);
+    if (this._explicitDb) {
+      this.geminiClient?.attachDb?.(this._explicitDb);
+      this.orch?.setRuntimeDb?.(this._explicitDb);
+    }
     this.workerId = workerId;
     this.pollIntervalMs = pollIntervalMs;
     this.schedulerIntervalMs = schedulerIntervalMs;
@@ -64,49 +67,57 @@ export class BackgroundJobWorker {
     this.role = 'all';
     this._isPolling = false;
     this._isScheduling = false;
-    this.schedulerLockTtlMs = Math.max(5000, Number(process.env.SCHEDULER_LOCK_TTL_MS || 25000));
+    this.schedulerLockTtlMs = schedulerLockTtlMs
+      ? Math.max(1000, Number(schedulerLockTtlMs))
+      : Math.max(5000, Number(process.env.SCHEDULER_LOCK_TTL_MS || 25000));
     this.staleHeartbeatMs = Math.max(15000, Number(process.env.WORKER_STALE_MS || 60000));
+    this.runtimeDb = this._explicitDb;
   }
 
-  tryAcquireSchedulerLock(
+  get db() {
+    return this._explicitDb || resolveAsyncDatabase(null);
+  }
+
+  set db(value) {
+    this._explicitDb = value ? resolveAsyncDatabase(value) : null;
+  }
+
+  setRuntimeDb(runtimeDb) {
+    if (!runtimeDb) {
+      this._explicitDb = null;
+      this.runtimeDb = null;
+      return;
+    }
+    this._explicitDb = resolveAsyncDatabase(runtimeDb);
+    this.runtimeDb = this._explicitDb;
+    this.geminiClient?.attachDb?.(this._explicitDb);
+    this.orch?.setRuntimeDb?.(this._explicitDb);
+  }
+
+  async tryAcquireSchedulerLock(
     lockName = 'safora-global-scheduler',
     ttlMs = this.schedulerLockTtlMs,
     nowMs = Date.now()
   ) {
     const nowIso = new Date(nowMs).toISOString();
-    const expiresIso = new Date(nowMs + Math.max(1000, ttlMs)).toISOString();
-    const res = this.db
-      .prepare(
-        `INSERT INTO scheduler_locks (lock_name, owner_id, acquired_at, expires_at)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(lock_name) DO UPDATE SET
-           owner_id = excluded.owner_id,
-           acquired_at = excluded.acquired_at,
-           expires_at = excluded.expires_at
-         WHERE scheduler_locks.owner_id = excluded.owner_id
-            OR scheduler_locks.expires_at <= ?`
-      )
-      .run(lockName, this.workerId, nowIso, expiresIso, nowIso);
-    return Number(res?.changes || 0) > 0;
+    return this.db.tryAcquireSchedulerLock(lockName, this.workerId, ttlMs, nowIso);
   }
 
-  _upsertHeartbeat(status = 'running', lastError = this.lastError) {
+  async _upsertHeartbeat(status = 'running', lastError = this.lastError) {
     const now = new Date().toISOString();
     try {
-      this.db
-        .prepare(
-          `INSERT INTO worker_heartbeats
-           (worker_id, status, started_at, last_heartbeat_at, active_jobs_count, processed_total, failed_total, last_error)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(worker_id) DO UPDATE SET
-             status = excluded.status,
-             last_heartbeat_at = excluded.last_heartbeat_at,
-             active_jobs_count = excluded.active_jobs_count,
-             processed_total = excluded.processed_total,
-             failed_total = excluded.failed_total,
-             last_error = excluded.last_error`
-        )
-        .run(
+      await this.db.run(
+        `INSERT INTO worker_heartbeats
+         (worker_id, status, started_at, last_heartbeat_at, active_jobs_count, processed_total, failed_total, last_error)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(worker_id) DO UPDATE SET
+           status = excluded.status,
+           last_heartbeat_at = excluded.last_heartbeat_at,
+           active_jobs_count = excluded.active_jobs_count,
+           processed_total = excluded.processed_total,
+           failed_total = excluded.failed_total,
+           last_error = excluded.last_error`,
+        [
           this.workerId,
           status,
           this.startedAt,
@@ -114,22 +125,23 @@ export class BackgroundJobWorker {
           this.activeJobs.size,
           this.processedTotal,
           this.failedTotal,
-          lastError
-        );
+          lastError,
+        ]
+      );
     } catch {
       // Ignore heartbeat write error if DB is closing during shutdown
     }
   }
 
-  recoverInterruptedJobs() {
+  async recoverInterruptedJobs() {
     const now = new Date().toISOString();
-    const res = this.db
-      .prepare(
-        `UPDATE background_jobs
-         SET status = 'queued', lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
-         WHERE status = 'running'`
-      )
-      .run(now);
+    const res = await this.db.run(
+      `UPDATE background_jobs
+       SET status = 'queued', lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
+       WHERE status = 'running'
+         AND (lease_owner IS NULL OR lease_owner = ?)`,
+      [now, this.workerId]
+    );
     const count = Number(res.changes || 0);
     if (count > 0) {
       logEvent('info', 'worker', 'recovered_interrupted_jobs', { count, workerId: this.workerId });
@@ -137,17 +149,16 @@ export class BackgroundJobWorker {
     return count;
   }
 
-  reclaimExpiredLeases() {
+  async reclaimExpiredLeases() {
     const now = new Date().toISOString();
-    const res = this.db
-      .prepare(
-        `UPDATE background_jobs
-         SET status = 'retrying', lease_owner = NULL, lease_expires_at = NULL,
-             last_error = COALESCE(last_error, 'Job lease expired before completion'),
-             next_run_at = ?, updated_at = ?
-         WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?`
-      )
-      .run(now, now, now);
+    const res = await this.db.run(
+      `UPDATE background_jobs
+       SET status = 'retrying', lease_owner = NULL, lease_expires_at = NULL,
+           last_error = COALESCE(last_error, 'Job lease expired before completion'),
+           next_run_at = ?, updated_at = ?
+       WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?`,
+      [now, now, now]
+    );
     const count = Number(res.changes || 0);
     if (count > 0) {
       logEvent('warn', 'worker', 'reclaimed_expired_leases', { count, workerId: this.workerId });
@@ -155,7 +166,7 @@ export class BackgroundJobWorker {
     return count;
   }
 
-  start({ role = process.env.WORKER_ROLE || 'all' } = {}) {
+  async start({ role = process.env.WORKER_ROLE || 'all' } = {}) {
     const normalizedRole = ['worker', 'scheduler', 'all'].includes(role) ? role : 'all';
     this.role = normalizedRole;
     const runPoll = normalizedRole === 'all' || normalizedRole === 'worker';
@@ -164,17 +175,18 @@ export class BackgroundJobWorker {
     this.stopping = false;
     this.startedAt = new Date().toISOString();
     if (runPoll) {
-      this.recoverInterruptedJobs();
+      await this.recoverInterruptedJobs();
     }
-    this._upsertHeartbeat('running');
+    await this._upsertHeartbeat('running');
 
     if (runPoll && !this.pollTimer) {
       this.pollTimer = setInterval(() => {
-        this._upsertHeartbeat('running');
+        if (this.stopping) return;
+        this._upsertHeartbeat('running').catch(() => {});
         if (this._isPolling) return;
         this.processDueJobs().catch((err) => {
           this.lastError = err?.message || 'Poll error';
-          this._upsertHeartbeat('running', this.lastError);
+          this._upsertHeartbeat('running', this.lastError).catch(() => {});
           logEvent('error', 'worker', 'poll_error', { error: this.lastError });
         });
       }, this.pollIntervalMs);
@@ -183,13 +195,13 @@ export class BackgroundJobWorker {
 
     if (runScheduler && !this.schedulerTimer) {
       this.schedulerTimer = setInterval(async () => {
-        if (this._isScheduling) return;
+        if (this.stopping || this._isScheduling) return;
         this._isScheduling = true;
         try {
-          this._upsertHeartbeat('running');
+          await this._upsertHeartbeat('running');
           await this.runScheduledMonitoringTick();
           await this.notifier.processPendingDeliveries().catch(() => {});
-          this.maintenance.pruneExpiredAcrossWorkspaces();
+          await this.maintenance.pruneExpiredAcrossWorkspaces().catch(() => {});
         } catch (err) {
           this.lastError = err?.message || 'Scheduler error';
           logEvent('error', 'scheduler', 'tick_error', { error: this.lastError });
@@ -205,7 +217,6 @@ export class BackgroundJobWorker {
 
   async stop(graceMs = 5000) {
     this.stopping = true;
-    this._upsertHeartbeat('stopping');
 
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
@@ -216,6 +227,8 @@ export class BackgroundJobWorker {
       this.schedulerTimer = null;
     }
 
+    await this._upsertHeartbeat('stopping');
+
     if (this.inFlightPromises.size > 0) {
       await Promise.race([
         Promise.allSettled([...this.inFlightPromises]),
@@ -223,7 +236,7 @@ export class BackgroundJobWorker {
       ]);
     }
 
-    this._upsertHeartbeat('stopped');
+    await this._upsertHeartbeat('stopped');
     logEvent('info', 'worker', 'stopped', {
       workerId: this.workerId,
       processedTotal: this.processedTotal,
@@ -231,13 +244,17 @@ export class BackgroundJobWorker {
     });
   }
 
-  getWorkerHealth() {
-    const rows = this.db
-      .prepare(`SELECT * FROM worker_heartbeats ORDER BY last_heartbeat_at DESC LIMIT 10`)
-      .all();
-    const schedulerLocks = this.db
-      .prepare(`SELECT * FROM scheduler_locks ORDER BY expires_at DESC LIMIT 5`)
-      .all();
+  async getWorkerHealth() {
+    const activeDriver = this.db?.driver || this.runtimeDb?.driver || getDatabaseConfig().driver;
+    let rows = [];
+    let schedulerLocks = [];
+    try {
+      rows = await this.db.all(`SELECT * FROM worker_heartbeats ORDER BY last_heartbeat_at DESC LIMIT 10`);
+      schedulerLocks = await this.db.all(`SELECT * FROM scheduler_locks ORDER BY expires_at DESC LIMIT 5`);
+    } catch {
+      rows = [];
+      schedulerLocks = [];
+    }
     const nowMs = Date.now();
     const staleWorkers = rows.filter(
       (row) =>
@@ -248,7 +265,7 @@ export class BackgroundJobWorker {
     return {
       currentWorkerId: this.workerId,
       role: this.role,
-      databaseDriver: getDatabaseConfig().driver,
+      databaseDriver: activeDriver,
       embeddedRunning: Boolean(this.pollTimer || this.schedulerTimer) && !this.stopping,
       pollRunning: Boolean(this.pollTimer) && !this.stopping,
       schedulerRunning: Boolean(this.schedulerTimer) && !this.stopping,
@@ -265,66 +282,53 @@ export class BackgroundJobWorker {
     if (this.stopping || this._isPolling) return 0;
     this._isPolling = true;
     try {
+      await this.reclaimExpiredLeases();
+      const nowIso = new Date().toISOString();
 
-    this.reclaimExpiredLeases();
-    const now = new Date().toISOString();
-    const candidates = this.db
-      .prepare(
-        `SELECT * FROM background_jobs
-         WHERE status IN ('queued', 'retrying') AND next_run_at <= ?
-         ORDER BY created_at ASC LIMIT 12`
-      )
-      .all(now);
+      let processed = 0;
+      const batch = [];
 
-    let processed = 0;
-    const batch = [];
+      while (!this.stopping && this.activeJobs.size < this.maxConcurrentInvestigations) {
+        const defaultLeaseExpiresAt = new Date(Date.now() + this.defaultJobTimeoutMs).toISOString();
+        const jobRow = await this.db.claimNextJobForWorker(
+          this.workerId,
+          nowIso,
+          defaultLeaseExpiresAt,
+          this.maxConcurrentPerUser
+        );
+        if (!jobRow) break;
 
-    for (const jobRow of candidates) {
-      if (this.activeJobs.size >= this.maxConcurrentInvestigations) break;
-      if (this.activeJobs.has(jobRow.id)) continue;
-      if (jobRow.event_id && this.activeEventIds.has(jobRow.event_id)) continue;
+        const nextAttempt = Number(jobRow.attempts || 1);
+        const customJobTimeout =
+          jobRow.timeout_ms && Number(jobRow.timeout_ms) !== 45000 ? Number(jobRow.timeout_ms) : null;
+        const timeoutMs = customJobTimeout ?? this.defaultJobTimeoutMs;
 
-      const runningForUser = this.db
-        .prepare(
-          `SELECT COUNT(*) as cnt FROM background_jobs WHERE user_id = ? AND status = 'running'`
-        )
-        .get(jobRow.user_id);
+        if (customJobTimeout !== null) {
+          const customLeaseExpiresAt = new Date(Date.now() + timeoutMs).toISOString();
+          await this.db.run(
+            `UPDATE background_jobs SET lease_expires_at = ? WHERE id = ? AND lease_owner = ?`,
+            [customLeaseExpiresAt, jobRow.id, this.workerId]
+          );
+        }
 
-      if (Number(runningForUser?.cnt || 0) >= this.maxConcurrentPerUser) {
-        continue;
+        this.activeJobs.add(jobRow.id);
+        if (jobRow.event_id) this.activeEventIds.add(jobRow.event_id);
+        processed++;
+
+        const p = this._runJobWithTimeout(jobRow, nextAttempt, timeoutMs, agentOverrides).finally(
+          async () => {
+            this.activeJobs.delete(jobRow.id);
+            if (jobRow.event_id) this.activeEventIds.delete(jobRow.event_id);
+            this.inFlightPromises.delete(p);
+            if (!this.stopping) {
+              await this._upsertHeartbeat('running').catch(() => {});
+            }
+          }
+        );
+
+        this.inFlightPromises.add(p);
+        batch.push(p);
       }
-
-      const nextAttempt = Number(jobRow.attempts || 0) + 1;
-      const customJobTimeout =
-        jobRow.timeout_ms && Number(jobRow.timeout_ms) !== 45000 ? Number(jobRow.timeout_ms) : null;
-      const timeoutMs = customJobTimeout ?? this.defaultJobTimeoutMs;
-      const leaseExpiresAt = new Date(Date.now() + timeoutMs).toISOString();
-
-      // Atomic lease claim
-      const claimRes = this.db
-        .prepare(
-          `UPDATE background_jobs
-           SET status = 'running', attempts = ?, lease_owner = ?, lease_expires_at = ?, updated_at = ?
-           WHERE id = ? AND status IN ('queued', 'retrying')`
-        )
-        .run(nextAttempt, this.workerId, leaseExpiresAt, now, jobRow.id);
-
-      if (!claimRes.changes) continue;
-
-      this.activeJobs.add(jobRow.id);
-      if (jobRow.event_id) this.activeEventIds.add(jobRow.event_id);
-      processed++;
-
-      const p = this._runJobWithTimeout(jobRow, nextAttempt, timeoutMs, agentOverrides).finally(() => {
-        this.activeJobs.delete(jobRow.id);
-        if (jobRow.event_id) this.activeEventIds.delete(jobRow.event_id);
-        this.inFlightPromises.delete(p);
-        this._upsertHeartbeat(this.stopping ? 'stopping' : 'running');
-      });
-
-      this.inFlightPromises.add(p);
-      batch.push(p);
-    }
 
       await Promise.all(batch);
       return processed;
@@ -360,25 +364,23 @@ export class BackgroundJobWorker {
 
     // Idempotency guard: if an investigation for this event already finalized, complete cleanly
     if (jobRow.event_id) {
-      const existingInv = this.db
-        .prepare(
-          `SELECT id FROM investigations WHERE user_id = ? AND event_id = ? AND status IN ('completed', 'incomplete')`
-        )
-        .get(jobRow.user_id, jobRow.event_id);
+      const existingInv = await this.db.get(
+        `SELECT id FROM investigations WHERE user_id = ? AND event_id = ? AND status IN ('completed', 'incomplete')`,
+        [jobRow.user_id, jobRow.event_id]
+      );
       if (existingInv) {
-        this.db
-          .prepare(
-            `UPDATE background_jobs
-             SET status = 'completed', checkpoint_json = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = ?, completed_at = ?
-             WHERE id = ?`
-          )
-          .run(now, now, jobRow.id);
+        await this.db.run(
+          `UPDATE background_jobs
+           SET status = 'completed', checkpoint_json = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = ?, completed_at = ?
+           WHERE id = ?`,
+          [now, now, jobRow.id]
+        );
         return;
       }
     }
 
     if (jobRow.event_id) {
-      this.db.prepare(`UPDATE events SET status = 'processing' WHERE id = ?`).run(jobRow.event_id);
+      await this.db.run(`UPDATE events SET status = 'processing' WHERE id = ?`, [jobRow.event_id]);
     }
 
     automationBus.emitUserEvent(jobRow.user_id, 'job_updated', {
@@ -477,11 +479,12 @@ export class BackgroundJobWorker {
       const resumeState = jobRow.checkpoint_json ? JSON.parse(jobRow.checkpoint_json) : null;
       const prevCircuitDeferrals = Number(resumeState?.circuitDeferrals || 0);
 
-      const scanJob = this.orch.createJob({
+      const scanJob = await this.orch.createJob({
         message: payload.message,
         demoMode: useDemo,
         source: payload.sourceType || 'notification',
         sourceApp: payload.eventType || null,
+        workspaceId: jobRow.user_id,
       });
 
       completedScan = await this.orch.runJob(scanJob.id, {
@@ -523,25 +526,24 @@ export class BackgroundJobWorker {
             Math.max(Date.now() + retryDelayMs, providerNextRetryMs)
           ).toISOString();
           const recordedAttempts = isCircuitDeferred
-            ? Number(jobRow.attempts || 0)
+            ? Math.max(0, nextAttempt - 1)
             : nextAttempt;
 
-          this.db
-            .prepare(
-              `UPDATE background_jobs
-               SET status = 'retrying', attempts = ?, checkpoint_json = ?, lease_owner = NULL, lease_expires_at = NULL, last_error = ?, next_run_at = ?, updated_at = ?
-               WHERE id = ?`
-            )
-            .run(
+          await this.db.run(
+            `UPDATE background_jobs
+             SET status = 'retrying', attempts = ?, checkpoint_json = ?, lease_owner = NULL, lease_expires_at = NULL, last_error = ?, next_run_at = ?, updated_at = ?
+             WHERE id = ?`,
+            [
               recordedAttempts,
               savedCheckpoint,
               completedScan.error || 'Provider temporarily unavailable.',
               nextRunAt,
               new Date().toISOString(),
-              jobRow.id
-            );
+              jobRow.id,
+            ]
+          );
 
-          this.auth.recordAudit(jobRow.user_id, {
+          await this.auth.recordAudit(jobRow.user_id, {
             actor: 'system',
             action: isCircuitDeferred ? 'job_deferred_circuit_open' : 'investigation_checkpoint_retry',
             targetType: 'background_job',
@@ -572,6 +574,7 @@ export class BackgroundJobWorker {
           message: payload.message,
           source: payload.sourceType || 'manual',
           sourceApp: payload.eventType || null,
+          workspaceId: jobRow.user_id,
           checkpointState: completedScan.checkpointState || resumeState,
           errMsg: completedScan.error || 'AI provider unavailable after bounded retries.',
           executeTool: toolExec,
@@ -583,8 +586,8 @@ export class BackgroundJobWorker {
       }
     }
 
-    const settings = this.notifier.getSettings(jobRow.user_id);
-    const sources = this.ingestion.listSources(jobRow.user_id);
+    const settings = await this.notifier.getSettings(jobRow.user_id);
+    const sources = await this.ingestion.listSources(jobRow.user_id);
 
     const policyResult = evaluatePolicy({
       job: completedScan,
@@ -613,55 +616,55 @@ export class BackgroundJobWorker {
         : 'completed';
 
     const investigationId = randomUUID();
+    const policyDecisionId = randomUUID();
     const completedAt = new Date().toISOString();
 
-    this.db
-      .prepare(
+    await this.db.withTransaction(async (tx) => {
+      await tx.run(
         `INSERT INTO investigations
          (id, user_id, event_id, scan_id, source_type, status, threat_status, concern_level, risk_classification, confidence_score, false_positive_probability, evidence_quality, summary, findings_json, report_json, pre_filtered, agent_summary_json, created_at, completed_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        investigationId,
-        jobRow.user_id,
-        jobRow.event_id,
-        completedScan.id,
-        payload.sourceType || 'manual',
-        invStatus,
-        completedScan.finalReport.concernLevel,
-        policyResult.riskClassification,
-        policyResult.confidenceScore,
-        policyResult.falsePositiveProbability,
-        policyResult.evidenceQuality,
-        redactSensitiveText(completedScan.finalReport.messageSummary || ''),
-        JSON.stringify(completedScan.finalReport.warningSignals || []),
-        JSON.stringify(completedScan),
-        preFiltered ? 1 : 0,
-        JSON.stringify(agentSummary),
-        now,
-        completedAt
+         VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          investigationId,
+          jobRow.user_id,
+          jobRow.event_id,
+          completedScan.id,
+          payload.sourceType || 'manual',
+          invStatus,
+          completedScan.finalReport.concernLevel,
+          policyResult.riskClassification,
+          policyResult.confidenceScore,
+          policyResult.falsePositiveProbability,
+          policyResult.evidenceQuality,
+          redactSensitiveText(completedScan.finalReport.messageSummary || ''),
+          JSON.stringify(completedScan.finalReport.warningSignals || []),
+          JSON.stringify(completedScan),
+          preFiltered ? 1 : 0,
+          JSON.stringify(agentSummary),
+          now,
+          completedAt,
+        ]
       );
 
-    const policyDecisionId = randomUUID();
-    this.db
-      .prepare(
+      await tx.run(
         `INSERT INTO policy_decisions
          (id, user_id, investigation_id, risk_classification, evidence_quality, false_positive_probability, requires_approval, decision, evaluated_rules_json, proposed_actions_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        policyDecisionId,
-        jobRow.user_id,
-        investigationId,
-        policyResult.riskClassification,
-        policyResult.evidenceQuality,
-        policyResult.falsePositiveProbability,
-        policyResult.requiresApproval ? 1 : 0,
-        policyResult.decision,
-        JSON.stringify(policyResult.evaluatedRules),
-        JSON.stringify(policyResult.proposedActions),
-        completedAt
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          policyDecisionId,
+          jobRow.user_id,
+          investigationId,
+          policyResult.riskClassification,
+          policyResult.evidenceQuality,
+          policyResult.falsePositiveProbability,
+          policyResult.requiresApproval ? 1 : 0,
+          policyResult.decision,
+          JSON.stringify(policyResult.evaluatedRules),
+          JSON.stringify(policyResult.proposedActions),
+          completedAt,
+        ]
       );
+    });
 
     await this.executor.executePolicyPlan({
       userId: jobRow.user_id,
@@ -686,29 +689,30 @@ export class BackgroundJobWorker {
       });
     }
 
-    this.db
-      .prepare(
+    await this.db.withTransaction(async (tx) => {
+      await tx.run(
         `UPDATE background_jobs
          SET status = 'completed', scan_id = ?, checkpoint_json = NULL, lease_owner = NULL, lease_expires_at = NULL, updated_at = ?, completed_at = ?
-         WHERE id = ?`
-      )
-      .run(completedScan.id, completedAt, completedAt, jobRow.id);
+         WHERE id = ?`,
+        [completedScan.id, completedAt, completedAt, jobRow.id]
+      );
 
-    if (jobRow.event_id) {
-      this.db
-        .prepare(`UPDATE events SET status = ? WHERE id = ?`)
-        .run(invStatus === 'incomplete' ? 'completed_partial' : 'completed', jobRow.event_id);
-    }
+      if (jobRow.event_id) {
+        await tx.run(`UPDATE events SET status = ? WHERE id = ?`, [
+          invStatus === 'incomplete' ? 'completed_partial' : 'completed',
+          jobRow.event_id,
+        ]);
+      }
+
+      await tx.run(
+        `UPDATE automation_settings SET last_successful_run_at = ?, updated_at = ? WHERE user_id = ?`,
+        [completedAt, completedAt, jobRow.user_id]
+      );
+    });
 
     if (payload.sourceId) {
-      this.ingestion.recordSourceSyncSuccess(payload.sourceId);
+      await this.ingestion.recordSourceSyncSuccess(payload.sourceId);
     }
-
-    this.db
-      .prepare(
-        `UPDATE automation_settings SET last_successful_run_at = ?, updated_at = ? WHERE user_id = ?`
-      )
-      .run(completedAt, completedAt, jobRow.user_id);
 
     automationBus.emitUserEvent(jobRow.user_id, 'investigation_completed', {
       investigationId,
@@ -731,15 +735,14 @@ export class BackgroundJobWorker {
       const delayMs = this.baseRetryDelayMs * Math.pow(2, nextAttempt - 1);
       const nextRunAt = new Date(Date.now() + delayMs).toISOString();
 
-      this.db
-        .prepare(
-          `UPDATE background_jobs
-           SET status = 'retrying', lease_owner = NULL, lease_expires_at = NULL, last_error = ?, next_run_at = ?, updated_at = ?
-           WHERE id = ?`
-        )
-        .run(errMsg, nextRunAt, failTime, jobRow.id);
+      await this.db.run(
+        `UPDATE background_jobs
+         SET status = 'retrying', lease_owner = NULL, lease_expires_at = NULL, last_error = ?, next_run_at = ?, updated_at = ?
+         WHERE id = ?`,
+        [errMsg, nextRunAt, failTime, jobRow.id]
+      );
 
-      this.auth.recordAudit(jobRow.user_id, {
+      await this.auth.recordAudit(jobRow.user_id, {
         actor: 'system',
         action: 'job_retry_scheduled',
         targetType: 'background_job',
@@ -756,19 +759,20 @@ export class BackgroundJobWorker {
         error: errMsg,
       });
     } else {
-      this.db
-        .prepare(
+      await this.db.withTransaction(async (tx) => {
+        await tx.run(
           `UPDATE background_jobs
            SET status = 'dead_letter', lease_owner = NULL, lease_expires_at = NULL, last_error = ?, updated_at = ?, completed_at = ?
-           WHERE id = ?`
-        )
-        .run(errMsg, failTime, failTime, jobRow.id);
+           WHERE id = ?`,
+          [errMsg, failTime, failTime, jobRow.id]
+        );
 
-      if (jobRow.event_id) {
-        this.db.prepare(`UPDATE events SET status = 'failed' WHERE id = ?`).run(jobRow.event_id);
-      }
+        if (jobRow.event_id) {
+          await tx.run(`UPDATE events SET status = 'failed' WHERE id = ?`, [jobRow.event_id]);
+        }
+      });
 
-      this.auth.recordAudit(jobRow.user_id, {
+      await this.auth.recordAudit(jobRow.user_id, {
         actor: 'system',
         action: 'job_moved_to_dead_letter',
         targetType: 'background_job',
@@ -795,20 +799,18 @@ export class BackgroundJobWorker {
     }
   }
 
-  scheduleRecheckJob(userId, investigationId, payload, delayMs = 60 * 60 * 1000) {
+  async scheduleRecheckJob(userId, investigationId, payload, delayMs = 60 * 60 * 1000) {
     const id = randomUUID();
     const now = new Date().toISOString();
     const nextRunAt = new Date(Date.now() + delayMs).toISOString();
     const idempotencyKey = `${userId}:recheck:${investigationId}`;
 
     try {
-      this.db
-        .prepare(
-          `INSERT INTO background_jobs
-           (id, user_id, event_id, scan_id, job_type, status, attempts, max_attempts, next_run_at, last_error, idempotency_key, payload_json, created_at, updated_at)
-           VALUES (?, ?, NULL, NULL, 'scheduled_recheck', 'queued', 0, 2, ?, NULL, ?, ?, ?, ?)`
-        )
-        .run(
+      await this.db.run(
+        `INSERT INTO background_jobs
+         (id, user_id, event_id, scan_id, job_type, status, attempts, max_attempts, next_run_at, last_error, idempotency_key, payload_json, created_at, updated_at)
+         VALUES (?, ?, NULL, NULL, 'scheduled_recheck', 'queued', 0, 2, ?, NULL, ?, ?, ?, ?)`,
+        [
           id,
           userId,
           nextRunAt,
@@ -822,32 +824,33 @@ export class BackgroundJobWorker {
             forceFullInvestigation: true,
           }),
           now,
-          now
-        );
+          now,
+        ]
+      );
       return { id, nextRunAt };
     } catch {
       return null;
     }
   }
 
-  retryDeadLetterJob(userId, jobId) {
-    const row = this.db
-      .prepare(`SELECT * FROM background_jobs WHERE user_id = ? AND id = ?`)
-      .get(userId, jobId);
+  async retryDeadLetterJob(userId, jobId) {
+    const row = await this.db.get(
+      `SELECT * FROM background_jobs WHERE user_id = ? AND id = ?`,
+      [userId, jobId]
+    );
     if (!row) return { ok: false, error: 'Background job not found.' };
     if (row.status !== 'dead_letter') {
       return { ok: false, error: `Only dead_letter jobs can be retried (current: ${row.status}).` };
     }
     const now = new Date().toISOString();
-    this.db
-      .prepare(
-        `UPDATE background_jobs
-         SET status = 'queued', attempts = 0, last_error = NULL, lease_owner = NULL, lease_expires_at = NULL, next_run_at = ?, updated_at = ?, completed_at = NULL
-         WHERE id = ?`
-      )
-      .run(now, now, jobId);
+    await this.db.run(
+      `UPDATE background_jobs
+       SET status = 'queued', attempts = 0, last_error = NULL, lease_owner = NULL, lease_expires_at = NULL, next_run_at = ?, updated_at = ?, completed_at = NULL
+       WHERE id = ?`,
+      [now, now, jobId]
+    );
 
-    this.auth.recordAudit(userId, {
+    await this.auth.recordAudit(userId, {
       actor: 'user',
       action: 'dead_letter_job_retried',
       targetType: 'background_job',
@@ -860,12 +863,12 @@ export class BackgroundJobWorker {
   }
 
   async runScheduledMonitoringTick({ bypassLock = false } = {}) {
-    if (!bypassLock && !this.tryAcquireSchedulerLock()) {
+    if (!bypassLock && !(await this.tryAcquireSchedulerLock())) {
       return 0;
     }
-    const enabledSettings = this.db
-      .prepare(`SELECT * FROM automation_settings WHERE monitoring_enabled = 1`)
-      .all();
+    const enabledSettings = await this.db.all(
+      `SELECT * FROM automation_settings WHERE monitoring_enabled = 1`
+    );
 
     const nowMs = Date.now();
     let enqueued = 0;
@@ -880,12 +883,11 @@ export class BackgroundJobWorker {
         continue;
       }
 
-      const scheduledSources = this.db
-        .prepare(
-          `SELECT * FROM connected_sources
-           WHERE user_id = ? AND status = 'connected' AND source_type IN ('url_watcher', 'scheduled_url_check', 'api_integration')`
-        )
-        .all(s.user_id);
+      const scheduledSources = await this.db.all(
+        `SELECT * FROM connected_sources
+         WHERE user_id = ? AND status = 'connected' AND source_type IN ('url_watcher', 'scheduled_url_check', 'api_integration')`,
+        [s.user_id]
+      );
 
       for (const src of scheduledSources) {
         const cfg = JSON.parse(src.config_json || '{}');
@@ -920,7 +922,7 @@ export class BackgroundJobWorker {
           }
         }
 
-        const res = this.ingestion.ingestEvent(s.user_id, {
+        const res = await this.ingestion.ingestEvent(s.user_id, {
           sourceId: src.id,
           sourceType: src.source_type,
           eventType,
@@ -931,28 +933,27 @@ export class BackgroundJobWorker {
         if (res.ok && !res.duplicate) {
           enqueued++;
           // Store sourceId inside job payload so completion updates source sync timestamps
-          this.db
-            .prepare(`UPDATE background_jobs SET payload_json = ? WHERE id = ?`)
-            .run(
+          const createdJob = await this.db.get(
+            `SELECT payload_json FROM background_jobs WHERE id = ?`,
+            [res.jobId]
+          );
+          if (createdJob) {
+            await this.db.run(`UPDATE background_jobs SET payload_json = ? WHERE id = ?`, [
               JSON.stringify({
-                ...JSON.parse(
-                  this.db
-                    .prepare(`SELECT payload_json FROM background_jobs WHERE id = ?`)
-                    .get(res.jobId).payload_json
-                ),
+                ...JSON.parse(createdJob.payload_json || '{}'),
                 sourceId: src.id,
               }),
-              res.jobId
-            );
+              res.jobId,
+            ]);
+          }
         }
       }
 
       const nowIso = new Date().toISOString();
-      this.db
-        .prepare(
-          `UPDATE automation_settings SET last_successful_run_at = ?, updated_at = ? WHERE user_id = ?`
-        )
-        .run(nowIso, nowIso, s.user_id);
+      await this.db.run(
+        `UPDATE automation_settings SET last_successful_run_at = ?, updated_at = ? WHERE user_id = ?`,
+        [nowIso, nowIso, s.user_id]
+      );
 
       automationBus.emitUserEvent(s.user_id, 'monitoring_tick', {
         timestamp: nowIso,
@@ -963,14 +964,13 @@ export class BackgroundJobWorker {
     return enqueued;
   }
 
-  listJobs(userId, limit = 40) {
+  async listJobs(userId, limit = 40) {
     const safeLimit = Math.min(Math.max(1, Number(limit) || 40), 100);
-    return this.db
-      .prepare(
-        `SELECT id, event_id, scan_id, job_type, status, attempts, max_attempts, lease_owner, lease_expires_at, next_run_at, last_error, created_at, updated_at, completed_at
-         FROM background_jobs WHERE user_id = ? ORDER BY created_at DESC LIMIT ?`
-      )
-      .all(userId, safeLimit);
+    return this.db.all(
+      `SELECT id, event_id, scan_id, job_type, status, attempts, max_attempts, lease_owner, lease_expires_at, next_run_at, last_error, created_at, updated_at, completed_at
+       FROM background_jobs WHERE user_id = ? ORDER BY created_at DESC LIMIT ?`,
+      [userId, safeLimit]
+    );
   }
 }
 

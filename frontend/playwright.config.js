@@ -44,6 +44,8 @@ export default defineConfig({
             env: {
               ...process.env,
               PORT: '3001',
+              DB_DRIVER: 'sqlite',
+              DATABASE_URL: '',
               CORS_ORIGIN: 'http://127.0.0.1:4173,http://localhost:4173,http://localhost:5173',
               SAFORA_DB_PATH: e2eDbPath,
             },

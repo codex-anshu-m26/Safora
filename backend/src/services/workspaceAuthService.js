@@ -1,57 +1,59 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { defaultDb } from '../db/database.js';
+import { resolveAsyncDatabase } from '../db/databaseConfig.js';
 
 function hashToken(token) {
   return createHash('sha256').update(String(token)).digest('hex');
 }
 
 export class WorkspaceAuthService {
-  constructor(db = defaultDb) {
-    this.db = db;
+  constructor(db = null) {
+    this.db = resolveAsyncDatabase(db);
   }
 
-  createWorkspace({ label = 'Default SAFORA Workspace' } = {}) {
+  async createWorkspace({ label = 'Default SAFORA Workspace' } = {}) {
     const id = randomUUID();
     const token = randomBytes(32).toString('hex');
     const tokenHash = hashToken(token);
     const now = new Date().toISOString();
 
-    this.db
-      .prepare(
+    await this.db.withTransaction(async (tx) => {
+      await tx.run(
         `INSERT INTO workspaces (id, label, token_hash, retention_days, created_at, last_seen_at)
-         VALUES (?, ?, ?, 30, ?, ?)`
-      )
-      .run(id, label, tokenHash, now, now);
+         VALUES (?, ?, ?, 30, ?, ?)`,
+        [id, label, tokenHash, now, now]
+      );
 
-    this.db
-      .prepare(
-        `INSERT INTO automation_settings (user_id, updated_at) VALUES (?, ?)`
-      )
-      .run(id, now);
+      await tx.run(
+        `INSERT INTO automation_settings (user_id, updated_at) VALUES (?, ?)`,
+        [id, now]
+      );
 
-    this.recordAudit(id, {
-      actor: 'user',
-      action: 'workspace_created',
-      targetType: 'workspace',
-      targetId: id,
-      outcome: 'success',
-      details: { label },
+      await this.recordAudit(
+        id,
+        {
+          actor: 'user',
+          action: 'workspace_created',
+          targetType: 'workspace',
+          targetId: id,
+          outcome: 'success',
+          details: { label },
+        },
+        tx
+      );
     });
 
     return {
-      workspace: this.getWorkspaceById(id),
+      workspace: await this.getWorkspaceById(id),
       workspaceToken: token,
     };
   }
 
-  verifyWorkspaceToken(token) {
+  async verifyWorkspaceToken(token) {
     if (typeof token !== 'string' || token.trim().length < 16) {
       return null;
     }
     const candidateHash = hashToken(token.trim());
-    const row = this.db
-      .prepare(`SELECT * FROM workspaces WHERE token_hash = ?`)
-      .get(candidateHash);
+    const row = await this.db.get(`SELECT * FROM workspaces WHERE token_hash = ?`, [candidateHash]);
 
     if (!row) return null;
 
@@ -63,70 +65,79 @@ export class WorkspaceAuthService {
     }
 
     const now = new Date().toISOString();
-    this.db.prepare(`UPDATE workspaces SET last_seen_at = ? WHERE id = ?`).run(now, row.id);
+    await this.db.run(`UPDATE workspaces SET last_seen_at = ? WHERE id = ?`, [now, row.id]);
     return this.getWorkspaceById(row.id);
   }
 
-  getWorkspaceById(id) {
-    const row = this.db
-      .prepare(`SELECT id, label, retention_days, created_at, last_seen_at FROM workspaces WHERE id = ?`)
-      .get(id);
+  async getWorkspaceById(id) {
+    const row = await this.db.get(
+      `SELECT id, label, retention_days, created_at, last_seen_at FROM workspaces WHERE id = ?`,
+      [id]
+    );
     return row ? { ...row } : null;
   }
 
-  updateRetention(userId, retentionDays) {
+  async updateRetention(userId, retentionDays) {
     const safeDays = Math.min(Math.max(1, Number(retentionDays) || 30), 365);
-    this.db
-      .prepare(`UPDATE workspaces SET retention_days = ? WHERE id = ?`)
-      .run(safeDays, userId);
-    this.recordAudit(userId, {
-      actor: 'user',
-      action: 'retention_updated',
-      targetType: 'workspace',
-      targetId: userId,
-      outcome: 'success',
-      details: { retentionDays: safeDays },
+    await this.db.withTransaction(async (tx) => {
+      await tx.run(`UPDATE workspaces SET retention_days = ? WHERE id = ?`, [safeDays, userId]);
+      await this.recordAudit(
+        userId,
+        {
+          actor: 'user',
+          action: 'retention_updated',
+          targetType: 'workspace',
+          targetId: userId,
+          outcome: 'success',
+          details: { retentionDays: safeDays },
+        },
+        tx
+      );
     });
     return this.getWorkspaceById(userId);
   }
 
-  pruneExpiredData(userId) {
-    const ws = this.getWorkspaceById(userId);
+  async pruneExpiredData(userId) {
+    const ws = await this.getWorkspaceById(userId);
     if (!ws) return { prunedEvents: 0 };
     const cutoff = new Date(Date.now() - ws.retention_days * 24 * 60 * 60 * 1000).toISOString();
-    const res = this.db
-      .prepare(`DELETE FROM events WHERE user_id = ? AND created_at < ?`)
-      .run(userId, cutoff);
-    this.db
-      .prepare(`DELETE FROM notifications WHERE user_id = ? AND read = 1 AND created_at < ?`)
-      .run(userId, cutoff);
-    return { prunedEvents: Number(res.changes || 0) };
+    const prunedEvents = await this.db.withTransaction(async (tx) => {
+      const res = await tx.run(`DELETE FROM events WHERE user_id = ? AND created_at < ?`, [
+        userId,
+        cutoff,
+      ]);
+      await tx.run(`DELETE FROM notifications WHERE user_id = ? AND read = 1 AND created_at < ?`, [
+        userId,
+        cutoff,
+      ]);
+      return Number(res.changes || 0);
+    });
+    return { prunedEvents };
   }
 
-  recordAudit(userId, { actor, action, targetType, targetId, outcome, details = {} }) {
+  async recordAudit(userId, { actor, action, targetType, targetId, outcome, details = {} }, tx = null) {
+    const executor = tx || this.db;
     const id = randomUUID();
     const now = new Date().toISOString();
-    this.db
-      .prepare(
-        `INSERT INTO audit_logs (id, user_id, actor, action, target_type, target_id, outcome, details_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(id, userId, actor, action, targetType, targetId, outcome, JSON.stringify(details), now);
+    await executor.run(
+      `INSERT INTO audit_logs (id, user_id, actor, action, target_type, target_id, outcome, details_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [id, userId, actor, action, targetType, targetId, outcome, JSON.stringify(details), now]
+    );
     return id;
   }
 
-  listAuditLogs(userId, limit = 50) {
+  async listAuditLogs(userId, limit = 50) {
     const safeLimit = Math.min(Math.max(1, Number(limit) || 50), 200);
-    return this.db
-      .prepare(
-        `SELECT id, actor, action, target_type, target_id, outcome, details_json, created_at
-         FROM audit_logs WHERE user_id = ? ORDER BY created_at DESC LIMIT ?`
-      )
-      .all(userId, safeLimit)
-      .map((row) => ({
-        ...row,
-        details: JSON.parse(row.details_json || '{}'),
-      }));
+    const rows = await this.db.all(
+      `SELECT id, actor, action, target_type, target_id, outcome, details_json, created_at
+       FROM audit_logs WHERE user_id = ? ORDER BY created_at DESC LIMIT ?`,
+      [userId, safeLimit]
+    );
+    return rows.map((row) => ({
+      ...row,
+      details: JSON.parse(row.details_json || '{}'),
+    }));
   }
 }
 

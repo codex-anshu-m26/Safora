@@ -18,6 +18,7 @@ import { StepStatusBadge } from '../components/ConcernBadge';
 import {
   decideApproval,
   retryDeadLetterJob,
+  retryNotificationDelivery,
   sendTestNotificationEmail,
   triggerMonitoringTick,
   updateAutomationSettings,
@@ -34,6 +35,9 @@ export default function AutomationControlPage({ automationState, onRefresh }) {
   const metrics = automationState?.metrics;
   const workerHealth = automationState?.workerHealth;
   const deliverySummary = automationState?.deliverySummary;
+  const deliveries = automationState?.deliveries || [];
+  const notifications = automationState?.notifications || [];
+  const failedNotifications = notifications.filter((n) => n.emailStatus === 'failed');
   const integrity = automationState?.integrity;
   const provider = metrics?.provider || workerHealth?.provider || null;
   const agentStats = metrics?.agentStats || {
@@ -103,6 +107,24 @@ export default function AutomationControlPage({ automationState, onRefresh }) {
     try {
       const res = await sendTestNotificationEmail();
       setStatusMsg(`Test email sent via ${res.provider} (${res.emailStatus}).`);
+      await onRefresh?.();
+    } catch (err) {
+      setStatusMsg(err.message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleRetryDelivery(deliveryId) {
+    setSaving(true);
+    setStatusMsg('');
+    try {
+      const res = await retryNotificationDelivery(deliveryId);
+      setStatusMsg(
+        res.ok
+          ? `Delivery retried successfully via ${res.provider}.`
+          : res.error || 'Delivery retry failed.'
+      );
       await onRefresh?.();
     } catch (err) {
       setStatusMsg(err.message);
@@ -280,7 +302,7 @@ export default function AutomationControlPage({ automationState, onRefresh }) {
                 Failed: <strong className="text-rose-300">{activeWorker.failed_total}</strong>
               </div>
               <div>
-                SQLite Integrity:{' '}
+                Database Integrity ({integrity?.driver || 'sqlite'}):{' '}
                 <strong className={integrity?.ok ? 'text-teal-300' : 'text-rose-300'}>
                   {integrity?.result || 'unknown'}
                 </strong>
@@ -339,6 +361,67 @@ export default function AutomationControlPage({ automationState, onRefresh }) {
               <div className="text-[10px] uppercase text-slate-400">Unconfigured</div>
             </div>
           </div>
+
+          {failedNotifications.length > 0 && (
+            <div className="rounded border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-200">
+              {failedNotifications.length} failed email notification(s) recorded:{' '}
+              {failedNotifications
+                .slice(0, 2)
+                .map((n) => n.title)
+                .join(', ')}
+            </div>
+          )}
+
+          {deliveries.length > 0 && (
+            <div className="space-y-1.5 pt-2 border-t border-slate-800/80 max-h-40 overflow-y-auto pr-1">
+              <div className="text-[11px] font-semibold text-slate-300">
+                Recent Delivery History ({deliveries.length})
+              </div>
+              {deliveries.slice(0, 12).map((d) => {
+                const canRetry =
+                  d.channel === 'email' &&
+                  (d.status === 'failed' || d.status === 'not_configured') &&
+                  Boolean(settings.emailProviderConfigured);
+                return (
+                  <div
+                    key={d.id}
+                    className="flex items-center justify-between gap-2 rounded border border-slate-800 bg-[#060d1f] px-2.5 py-1.5 text-[11px]"
+                  >
+                    <div className="min-w-0">
+                      <span className="font-mono text-cyan-300 uppercase mr-1.5">{d.channel}</span>
+                      <span className="text-slate-200 truncate">{d.notificationTitle}</span>
+                      {d.lastError && (
+                        <div className="text-[10px] text-rose-300 truncate">{d.lastError}</div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span
+                        className={`uppercase text-[10px] font-semibold ${
+                          d.status === 'delivered'
+                            ? 'text-teal-300'
+                            : d.status === 'failed'
+                            ? 'text-rose-300'
+                            : 'text-slate-400'
+                        }`}
+                      >
+                        {d.status} ({d.attempts}/{d.maxAttempts})
+                      </span>
+                      {canRetry && (
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() => handleRetryDelivery(d.id)}
+                          className="rounded border border-cyan-500/40 px-2 py-0.5 text-[10px] text-cyan-200 hover:bg-cyan-500/10 disabled:opacity-50"
+                        >
+                          Retry
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </section>
       </div>
 

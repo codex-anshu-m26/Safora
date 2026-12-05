@@ -1,9 +1,14 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Link2, Pause, Play, Plus, Smartphone, Trash2 } from 'lucide-react';
-import { connectIntegration, updateIntegrationStatus } from '../services/automationApi';
-import { normalizeApiBase } from '../services/api';
-
-const API_BASE = normalizeApiBase();
+import {
+  connectIntegration,
+  createWorkspaceDevicePairing,
+  disconnectWorkspaceDevice,
+  fetchWorkspaceDevices,
+  fetchWorkspaceDeviceScans,
+  getStoredWorkspaceToken,
+  updateIntegrationStatus,
+} from '../services/automationApi';
 
 export default function IntegrationsPage({ automationState, onRefresh }) {
   const [sourceType, setSourceType] = useState('url_watcher');
@@ -12,12 +17,32 @@ export default function IntegrationsPage({ automationState, onRefresh }) {
   const [newSecret, setNewSecret] = useState('');
   const [err, setErr] = useState('');
 
-  // Phase 2A Device Pairing state
+  // Persistent Device Pairing state
   const [pairing, setPairing] = useState(null);
+  const [persistedDevices, setPersistedDevices] = useState([]);
   const [pairedScans, setPairedScans] = useState([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState(null);
 
   const catalog = automationState?.catalog || [];
   const sources = automationState?.sources || [];
+
+  const loadWorkspaceDevices = useCallback(async () => {
+    if (!automationState?.workspace?.id || !getStoredWorkspaceToken()) return;
+    try {
+      const data = await fetchWorkspaceDevices();
+      const list = data.devices || [];
+      setPersistedDevices(list);
+      if (list.length > 0 && !selectedDeviceId) {
+        setSelectedDeviceId(list[0].deviceId);
+      }
+    } catch {
+      // Ignore transient load error if workspace session is refreshing
+    }
+  }, [automationState?.workspace?.id, selectedDeviceId]);
+
+  useEffect(() => {
+    loadWorkspaceDevices();
+  }, [loadWorkspaceDevices]);
 
   async function handleConnect(e) {
     e.preventDefault();
@@ -45,38 +70,42 @@ export default function IntegrationsPage({ automationState, onRefresh }) {
 
   async function handleCreateDevicePairing() {
     setErr('');
-    const res = await fetch(`${API_BASE}/api/devices/pair`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ deviceLabel: 'Web Companion Link' }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setErr(data.error || 'Failed to create device pairing.');
-      return;
+    try {
+      const data = await createWorkspaceDevicePairing('Web Companion Link');
+      setPairing(data);
+      setSelectedDeviceId(data.deviceId);
+      await loadWorkspaceDevices();
+    } catch (e2) {
+      setErr(e2.message || 'Failed to create device pairing.');
     }
-    setPairing(data);
   }
 
-  async function handleRefreshDeviceScans() {
-    if (!pairing?.deviceToken) return;
-    const res = await fetch(`${API_BASE}/api/devices/scans`, {
-      headers: { Authorization: `Bearer ${pairing.deviceToken}` },
-    });
-    if (res.ok) {
-      const data = await res.json();
+  async function handleRefreshDeviceScans(targetDeviceId = selectedDeviceId || pairing?.deviceId) {
+    if (!targetDeviceId) return;
+    try {
+      const data = await fetchWorkspaceDeviceScans(targetDeviceId);
+      setSelectedDeviceId(targetDeviceId);
       setPairedScans(data.scans || []);
+    } catch (e2) {
+      setErr(e2.message || 'Failed to refresh synced scans.');
     }
   }
 
-  async function handleDisconnectDevice() {
-    if (!pairing?.deviceToken) return;
-    await fetch(`${API_BASE}/api/devices/disconnect`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${pairing.deviceToken}` },
-    });
-    setPairing(null);
-    setPairedScans([]);
+  async function handleDisconnectDevice(targetDeviceId = selectedDeviceId || pairing?.deviceId) {
+    if (!targetDeviceId) return;
+    try {
+      await disconnectWorkspaceDevice(targetDeviceId);
+      if (pairing?.deviceId === targetDeviceId) {
+        setPairing(null);
+      }
+      if (selectedDeviceId === targetDeviceId) {
+        setSelectedDeviceId(null);
+        setPairedScans([]);
+      }
+      await loadWorkspaceDevices();
+    } catch (e2) {
+      setErr(e2.message || 'Failed to disconnect pairing.');
+    }
   }
 
   return (
@@ -243,16 +272,16 @@ export default function IntegrationsPage({ automationState, onRefresh }) {
         )}
       </section>
 
-      {/* Phase 2A Paired Device Sync Section */}
+      {/* Persistent Paired Device Sync Section */}
       <section className="rounded-xl border border-slate-800 bg-[#091227] p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <Smartphone className="h-4 w-4 text-cyan-300" />
             <h2 className="text-sm font-semibold text-white">
-              Paired Device Synchronization (Phase 2A API)
+              Paired Device Synchronization ({persistedDevices.length} persistent)
             </h2>
           </div>
-          {!pairing ? (
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={handleCreateDevicePairing}
@@ -260,24 +289,25 @@ export default function IntegrationsPage({ automationState, onRefresh }) {
             >
               Generate Pairing Code
             </button>
-          ) : (
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={handleRefreshDeviceScans}
-                className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-200 hover:border-cyan-500/40"
-              >
-                Refresh Synced Scans ({pairedScans.length})
-              </button>
-              <button
-                type="button"
-                onClick={handleDisconnectDevice}
-                className="rounded-lg border border-rose-500/40 px-3 py-1.5 text-xs text-rose-200 hover:bg-rose-500/10"
-              >
-                Disconnect Pairing
-              </button>
-            </div>
-          )}
+            {(pairing || persistedDevices.length > 0) && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => handleRefreshDeviceScans()}
+                  className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-200 hover:border-cyan-500/40"
+                >
+                  Refresh Synced Scans ({pairedScans.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDisconnectDevice()}
+                  className="rounded-lg border border-rose-500/40 px-3 py-1.5 text-xs text-rose-200 hover:bg-rose-500/10"
+                >
+                  Disconnect Pairing
+                </button>
+              </>
+            )}
+          </div>
         </div>
 
         {pairing && (
@@ -290,6 +320,37 @@ export default function IntegrationsPage({ automationState, onRefresh }) {
               <code className="font-bold text-amber-300">{pairing.claimCode}</code> (expires{' '}
               {new Date(pairing.claimExpiresAt).toLocaleTimeString()})
             </div>
+          </div>
+        )}
+
+        {persistedDevices.length > 0 && (
+          <div className="grid gap-2 sm:grid-cols-2">
+            {persistedDevices.map((dev) => (
+              <div
+                key={dev.deviceId}
+                className={`rounded-lg border p-3 text-xs space-y-1 ${
+                  selectedDeviceId === dev.deviceId
+                    ? 'border-cyan-500/50 bg-cyan-500/5'
+                    : 'border-slate-800 bg-[#060d1f]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-white">{dev.deviceLabel}</span>
+                  <span
+                    className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                      dev.companionConnected
+                        ? 'bg-teal-500/15 text-teal-200'
+                        : 'bg-amber-500/15 text-amber-200'
+                    }`}
+                  >
+                    {dev.companionConnected ? 'Claimed' : 'Pending'}
+                  </span>
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  ID: <code>{dev.deviceId.slice(0, 12)}...</code> · Synced scans: {dev.scanCount}
+                </div>
+              </div>
+            ))}
           </div>
         )}
       </section>

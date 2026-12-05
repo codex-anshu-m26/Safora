@@ -132,15 +132,22 @@ export default function SettingsPage({ automationState, onRefresh, onWorkspaceCh
             </button>
             <button
               type="button"
+              disabled={integrity?.driver === 'postgres'}
               onClick={handleBackup}
-              className="inline-flex items-center gap-1 rounded border border-cyan-500/40 bg-cyan-500/10 px-3 py-1.5 text-cyan-200 hover:bg-cyan-500/20"
+              title={
+                integrity?.driver === 'postgres'
+                  ? 'Local SQLite file backups apply only to DB_DRIVER=sqlite; use Neon/PostgreSQL snapshots for Postgres.'
+                  : 'Create local SQLite VACUUM INTO snapshot'
+              }
+              className="inline-flex items-center gap-1 rounded border border-cyan-500/40 bg-cyan-500/10 px-3 py-1.5 text-cyan-200 hover:bg-cyan-500/20 disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              <Database className="h-3.5 w-3.5" /> Backup SQLite DB
+              <Database className="h-3.5 w-3.5" />{' '}
+              {integrity?.driver === 'postgres' ? 'Managed PostgreSQL' : 'Backup SQLite DB'}
             </button>
           </form>
           <div className="text-[11px] text-slate-400">
-            Database Integrity Check:{' '}
-            <strong className={integrity?.ok ? 'text-teal-300' : 'text-amber-300'}>
+            Database Integrity ({integrity?.driver || 'sqlite'}):{' '}
+            <strong className={integrity?.ok ? 'text-teal-300' : 'text-rose-300'}>
               {integrity?.result || 'pending'}
             </strong>
           </div>

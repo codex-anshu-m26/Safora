@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { defaultDb } from '../db/database.js';
+import { resolveAsyncDatabase } from '../db/databaseConfig.js';
 import { logEvent } from '../utils/logger.js';
 import { geminiClient } from './geminiService.js';
 
@@ -9,27 +9,35 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_BACKUP_DIR = path.resolve(__dirname, '../../data/backups');
 
 export class DbMaintenanceService {
-  constructor(db = defaultDb, backupDir = DEFAULT_BACKUP_DIR) {
-    this.db = db;
+  constructor(db = null, backupDir = DEFAULT_BACKUP_DIR) {
+    this.db = resolveAsyncDatabase(db);
     this.backupDir = backupDir;
   }
 
-  checkIntegrity() {
+  async checkIntegrity() {
     try {
-      const rows = this.db.prepare('PRAGMA integrity_check').all();
-      const result = rows?.[0]?.integrity_check || 'unknown';
-      const ok = result === 'ok';
-      return { ok, result, checkedAt: new Date().toISOString() };
+      return await this.db.checkIntegrity();
     } catch (err) {
       return {
         ok: false,
+        driver: this.db.driver || 'unknown',
         result: err?.message || 'integrity_check_failed',
         checkedAt: new Date().toISOString(),
       };
     }
   }
 
-  createBackup({ maxBackupsToKeep = 5 } = {}) {
+  async createBackup({ maxBackupsToKeep = 5 } = {}) {
+    if (this.db.driver === 'postgres') {
+      return {
+        ok: false,
+        status: 400,
+        driver: 'postgres',
+        error:
+          'Local SQLite file backups (VACUUM INTO) are disabled when DB_DRIVER=postgres. Use PostgreSQL native backups or Neon snapshots.',
+      };
+    }
+
     fs.mkdirSync(this.backupDir, { recursive: true });
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     const filename = `safora-backup-${stamp}.db`;
@@ -37,7 +45,7 @@ export class DbMaintenanceService {
 
     // SQLite VACUUM INTO creates a clean, consistent online snapshot even under WAL concurrency
     const escapedPath = targetPath.replace(/'/g, "''");
-    this.db.exec(`VACUUM INTO '${escapedPath}'`);
+    this.db.raw.exec(`VACUUM INTO '${escapedPath}'`);
 
     const files = fs
       .readdirSync(this.backupDir)
@@ -64,25 +72,29 @@ export class DbMaintenanceService {
     };
   }
 
-  pruneExpiredAcrossWorkspaces() {
-    const workspaces = this.db.prepare('SELECT id, retention_days FROM workspaces').all();
+  async pruneExpiredAcrossWorkspaces() {
+    const workspaces = await this.db.all('SELECT id, retention_days FROM workspaces');
     let totalPruned = 0;
 
     for (const ws of workspaces) {
       const days = Math.min(Math.max(1, Number(ws.retention_days) || 30), 365);
       const cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
-      const r1 = this.db
-        .prepare('DELETE FROM events WHERE user_id = ? AND created_at < ?')
-        .run(ws.id, cutoff);
-      const r2 = this.db
-        .prepare('DELETE FROM notifications WHERE user_id = ? AND read = 1 AND created_at < ?')
-        .run(ws.id, cutoff);
-      const r3 = this.db
-        .prepare(
-          `DELETE FROM background_jobs WHERE user_id = ? AND status = 'completed' AND completed_at < ?`
-        )
-        .run(ws.id, cutoff);
-      totalPruned += Number(r1.changes || 0) + Number(r2.changes || 0) + Number(r3.changes || 0);
+      const pruned = await this.db.withTransaction(async (tx) => {
+        const r1 = await tx.run('DELETE FROM events WHERE user_id = ? AND created_at < ?', [
+          ws.id,
+          cutoff,
+        ]);
+        const r2 = await tx.run(
+          'DELETE FROM notifications WHERE user_id = ? AND read = 1 AND created_at < ?',
+          [ws.id, cutoff]
+        );
+        const r3 = await tx.run(
+          `DELETE FROM background_jobs WHERE user_id = ? AND status = 'completed' AND completed_at < ?`,
+          [ws.id, cutoff]
+        );
+        return Number(r1.changes || 0) + Number(r2.changes || 0) + Number(r3.changes || 0);
+      });
+      totalPruned += pruned;
     }
 
     if (totalPruned > 0) {
@@ -91,43 +103,41 @@ export class DbMaintenanceService {
     return { totalPruned };
   }
 
-  getMetrics(userId = null, providerClient = geminiClient) {
+  async getMetrics(userId = null, providerClient = geminiClient) {
     const scopeSql = userId ? 'WHERE user_id = ?' : '';
     const params = userId ? [userId] : [];
 
-    const jobCounts = this.db
-      .prepare(
-        `SELECT status, COUNT(*) as cnt FROM background_jobs ${scopeSql} GROUP BY status`
-      )
-      .all(...params);
+    const jobCounts = await this.db.all(
+      `SELECT status, COUNT(*) as cnt FROM background_jobs ${scopeSql} GROUP BY status`,
+      params
+    );
     const jobsByStatus = { queued: 0, running: 0, retrying: 0, completed: 0, dead_letter: 0 };
     for (const r of jobCounts) jobsByStatus[r.status] = Number(r.cnt);
 
-    const recoveringRow = this.db
-      .prepare(
-        userId
-          ? `SELECT COUNT(*) as cnt FROM background_jobs WHERE user_id = ? AND status = 'retrying' AND checkpoint_json IS NOT NULL`
-          : `SELECT COUNT(*) as cnt FROM background_jobs WHERE status = 'retrying' AND checkpoint_json IS NOT NULL`
-      )
-      .get(...params);
+    const recoveringRow = await this.db.get(
+      userId
+        ? `SELECT COUNT(*) as cnt FROM background_jobs WHERE user_id = ? AND status = 'retrying' AND checkpoint_json IS NOT NULL`
+        : `SELECT COUNT(*) as cnt FROM background_jobs WHERE status = 'retrying' AND checkpoint_json IS NOT NULL`,
+      params
+    );
 
-    const invStats = this.db
-      .prepare(
-        `SELECT
-           COUNT(*) as total,
-           SUM(CASE WHEN pre_filtered = 1 THEN 1 ELSE 0 END) as pre_filtered,
-           SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) as completed_count,
-           SUM(CASE WHEN status = 'incomplete' THEN 1 ELSE 0 END) as incomplete_count,
-           SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed_count,
-           MAX(completed_at) as last_completed_at,
-           MAX(CASE WHEN pre_filtered = 0 AND status = 'completed' THEN completed_at ELSE NULL END) as last_ai_completed_at
-         FROM investigations ${scopeSql}`
-      )
-      .get(...params);
+    const invStats = await this.db.get(
+      `SELECT
+         COUNT(*) as total,
+         SUM(CASE WHEN pre_filtered = 1 THEN 1 ELSE 0 END) as pre_filtered,
+         SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) as completed_count,
+         SUM(CASE WHEN status = 'incomplete' THEN 1 ELSE 0 END) as incomplete_count,
+         SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed_count,
+         MAX(completed_at) as last_completed_at,
+         MAX(CASE WHEN pre_filtered = 0 AND status = 'completed' THEN completed_at ELSE NULL END) as last_ai_completed_at
+       FROM investigations ${scopeSql}`,
+      params
+    );
 
-    const invRows = this.db
-      .prepare(`SELECT agent_summary_json, report_json FROM investigations ${scopeSql}`)
-      .all(...params);
+    const invRows = await this.db.all(
+      `SELECT agent_summary_json, report_json FROM investigations ${scopeSql}`,
+      params
+    );
     const agentStats = {
       detective: { completed: 0, failed: 0 },
       evidence: { completed: 0, failed: 0 },
@@ -161,11 +171,10 @@ export class DbMaintenanceService {
       }
     }
 
-    const deliveryCounts = this.db
-      .prepare(
-        `SELECT status, COUNT(*) as cnt FROM notification_deliveries ${scopeSql} GROUP BY status`
-      )
-      .all(...params);
+    const deliveryCounts = await this.db.all(
+      `SELECT status, COUNT(*) as cnt FROM notification_deliveries ${scopeSql} GROUP BY status`,
+      params
+    );
     const deliveriesByStatus = {
       queued: 0,
       delivered: 0,
@@ -175,9 +184,9 @@ export class DbMaintenanceService {
     };
     for (const d of deliveryCounts) deliveriesByStatus[d.status] = Number(d.cnt);
 
-    const workers = this.db
-      .prepare('SELECT * FROM worker_heartbeats ORDER BY last_heartbeat_at DESC LIMIT 5')
-      .all();
+    const workers = await this.db.all(
+      'SELECT * FROM worker_heartbeats ORDER BY last_heartbeat_at DESC LIMIT 5'
+    );
 
     return {
       jobsByStatus,

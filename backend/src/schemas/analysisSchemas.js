@@ -166,7 +166,7 @@ export const ToolTraceSchema = z.object({
   id: z.string(),
   toolName: z.enum(['analyzeMessageSignals', 'lookupSafetyGuidance']),
   requestingAgent: z.string(),
-  input: z.record(z.any()),
+  input: z.record(z.string(), z.any()),
   output: z.any().nullable(),
   status: z.enum(['success', 'failed']),
   durationMs: z.number(),

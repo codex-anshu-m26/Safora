@@ -40,7 +40,7 @@ services:
       - key: WORKER_ROLE
         value: all
       - key: DB_DRIVER
-        value: sqlite
+        value: postgres
       - key: SAFORA_ALLOW_EMPTY_PG
         value: "false"
       - key: DATABASE_URL
@@ -64,11 +64,11 @@ services:
 
 # ---------------------------------------------------------------------------
 # Always-On Multi-Service Production Blueprint (COMMENTED — NOT AUTO-BILLED)
-# Render Free web services sleep after 15m inactivity and Render does not offer
+# Render Free web services sleep after ~15m inactivity and Render does not offer
 # free `type: worker` services. When upgrading for true 24/7 continuous
-# automation + external managed PostgreSQL (e.g. Neon/Supabase):
+# automation + Neon Managed PostgreSQL:
 #
-#   1. Web API (`safora-api`): RUN_EMBEDDED_WORKER=false, npm start
-#   2. Worker (`safora-worker`, type: worker): WORKER_ROLE=worker, npm run worker
-#   3. Scheduler (`safora-scheduler`, type: worker): WORKER_ROLE=scheduler, npm run scheduler
+#   1. Web API (`safora-api`): DB_DRIVER=postgres, RUN_EMBEDDED_WORKER=false, npm start
+#   2. Worker (`safora-worker`, type: worker): DB_DRIVER=postgres, WORKER_ROLE=worker, npm run worker
+#   3. Scheduler (`safora-scheduler`, type: worker): DB_DRIVER=postgres, WORKER_ROLE=scheduler, npm run scheduler
 # ---------------------------------------------------------------------------

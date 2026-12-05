@@ -55,30 +55,30 @@ const AGENT_ICONS = {
 
 const PROJECT_MILESTONES = [
   {
-    group: 'Development Milestones',
+    group: 'AI & Analysis Core',
     items: [
       { label: 'Three-agent sequential orchestrator (Detective → Evidence → Guardian)', done: true },
       { label: 'Live Gemini structured JSON integration + deterministic fallback mode', done: true },
       { label: 'Deterministic signal analyzer & curated safety knowledge base tools', done: true },
-      { label: 'Enterprise final report UI with expandable evidence & tool traces', done: true },
+      { label: 'Circuit breaker, bounded retries & per-workspace Gemini RPM controls', done: true },
     ],
   },
   {
-    group: 'Security Improvements',
+    group: 'Security & Isolation',
     items: [
-      { label: 'UUID v4 scan IDs + per-scan SHA-256 bearer access tokens', done: true },
+      { label: 'UUID v4 scan IDs + SHA-256 hashed bearer & device access tokens', done: true },
       { label: 'Header-based SSE streaming (Authorization Bearer, no URL tokens)', done: true },
-      { label: 'Zod validation, Helmet headers, CORS allowlist & rate limiting', done: true },
-      { label: 'Public internet abuse / global daily LLM quota cap (pre-launch)', done: false },
+      { label: 'Zod v4 validation, Helmet headers, CORS allowlist, SSRF guard & rate limits', done: true },
+      { label: 'PII redaction on synced scans, events & interactive scan previews', done: true },
     ],
   },
   {
-    group: 'Testing & Deployment',
+    group: 'Persistence & Runtime',
     items: [
-      { label: 'Backend orchestrator, tool & access-control test suite (9/9 passing)', done: true },
-      { label: 'Frontend production Vite bundle verification', done: true },
-      { label: 'Automated Chrome UI E2E run (requires remote debugging enabled)', done: false },
-      { label: 'Production deployment to Render (backend) & Vercel (frontend)', done: false },
+      { label: 'Dual SQLite + Neon PostgreSQL storage with migrations 001–003', done: true },
+      { label: 'Persistent paired device tokens, synced scans & interactive scan state', done: true },
+      { label: 'Worker SKIP LOCKED claiming, lease recovery & distributed scheduler locks', done: true },
+      { label: 'Production Vite SPA build & automated backend/Playwright verification', done: true },
     ],
   },
 ];
@@ -460,7 +460,7 @@ export default function OverviewPage({ history, activeJob, health, onOpenHistory
             </h2>
           </div>
           <span className="rounded border border-slate-700 bg-[#060d1f] px-2.5 py-0.5 text-[11px] text-slate-400">
-            Static Roadmap Checklist (Separate from Live Scan Data)
+            Platform Architecture Summary (Separate from Live Scan Data)
           </span>
         </div>
 

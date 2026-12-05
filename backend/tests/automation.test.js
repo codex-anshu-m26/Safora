@@ -23,7 +23,7 @@ function createIsolatedAutomationEnv({ defaultJobTimeoutMs = 45000 } = {}) {
   const ingestion = new IngestionService(db, auth, notifier);
   const executor = new ResponseExecutor(db, auth, notifier);
   const maintenance = new DbMaintenanceService(db);
-  const orch = new AnalysisOrchestrator();
+  const orch = new AnalysisOrchestrator({ db });
   const worker = new BackgroundJobWorker({
     db,
     orch,
@@ -38,6 +38,7 @@ function createIsolatedAutomationEnv({ defaultJobTimeoutMs = 45000 } = {}) {
   });
 
   const app = createApp({
+    db,
     automationDeps: { db, auth, notifier, ingestion, executor, worker, maintenance },
   });
 
@@ -237,9 +238,9 @@ test('End-to-end automated ingestion, PII redaction, duplicate prevention, 3-age
 
 test('Retry with exponential backoff, dead-letter queue, job failure alert, and manual recovery', async () => {
   const { auth, ingestion, worker, notifier } = createIsolatedAutomationEnv();
-  const { workspace } = auth.createWorkspace({ label: 'Retry Test' });
+  const { workspace } = await auth.createWorkspace({ label: 'Retry Test' });
 
-  const ing = ingestion.ingestEvent(workspace.id, {
+  const ing = await ingestion.ingestEvent(workspace.id, {
     eventType: 'text',
     content: CRITICAL_SCAM_MSG,
     demoMode: true,
@@ -271,38 +272,38 @@ test('Retry with exponential backoff, dead-letter queue, job failure alert, and 
 
   // Attempt 1 -> retrying
   await worker.processDueJobs(failOverrides);
-  let jobs = worker.listJobs(workspace.id);
+  let jobs = await worker.listJobs(workspace.id);
   assert.equal(jobs[0].status, 'retrying');
   assert.equal(jobs[0].attempts, 1);
 
   await new Promise((r) => setTimeout(r, 15));
   // Attempt 2 -> retrying
   await worker.processDueJobs(failOverrides);
-  jobs = worker.listJobs(workspace.id);
+  jobs = await worker.listJobs(workspace.id);
   assert.equal(jobs[0].status, 'retrying');
   assert.equal(jobs[0].attempts, 2);
 
   await new Promise((r) => setTimeout(r, 25));
   // Attempt 3 -> dead_letter + job_failure notification
   await worker.processDueJobs(failOverrides);
-  jobs = worker.listJobs(workspace.id);
+  jobs = await worker.listJobs(workspace.id);
   assert.equal(jobs[0].status, 'dead_letter');
   assert.equal(jobs[0].attempts, 3);
 
-  const notifs = notifier.list(workspace.id);
+  const notifs = await notifier.list(workspace.id);
   assert.ok(notifs.notifications.some((n) => n.type === 'job_failure'));
 
   // Retry dead-letter job -> recovers with normal demo agents
-  const retryRes = worker.retryDeadLetterJob(workspace.id, jobs[0].id);
+  const retryRes = await worker.retryDeadLetterJob(workspace.id, jobs[0].id);
   assert.equal(retryRes.ok, true);
   await worker.processDueJobs();
-  jobs = worker.listJobs(workspace.id);
+  jobs = await worker.listJobs(workspace.id);
   assert.equal(jobs[0].status, 'completed');
 });
 
 test('Crash recovery resets interrupted running jobs and scheduled monitoring runs authorized URL watchers', async () => {
   const { db, auth, ingestion, worker, app } = createIsolatedAutomationEnv();
-  const { workspace, workspaceToken } = auth.createWorkspace({ label: 'Scheduler Test' });
+  const { workspace, workspaceToken } = await auth.createWorkspace({ label: 'Scheduler Test' });
   const authHeader = { authorization: `Bearer ${workspaceToken}` };
 
   // Connect authorized URL watcher & enable monitoring
@@ -330,11 +331,11 @@ test('Crash recovery resets interrupted running jobs and scheduled monitoring ru
   assert.equal(enqueued, 1);
 
   // Simulate crash mid-job (`status = 'running'`) and verify recovery resets to `'queued'`
-  const job = worker.listJobs(workspace.id)[0];
+  const job = (await worker.listJobs(workspace.id))[0];
   db.prepare(`UPDATE background_jobs SET status = 'running' WHERE id = ?`).run(job.id);
-  const recovered = worker.recoverInterruptedJobs();
+  const recovered = await worker.recoverInterruptedJobs();
   assert.equal(recovered, 1);
-  assert.equal(worker.listJobs(workspace.id)[0].status, 'queued');
+  assert.equal((await worker.listJobs(workspace.id))[0].status, 'queued');
 
   // Pause & disconnect integration -> sends integration_disconnected notification and blocks new events
   const sourceId = connRes.json().source.id;
@@ -345,7 +346,7 @@ test('Crash recovery resets interrupted running jobs and scheduled monitoring ru
     body: { status: 'disconnected' },
   });
 
-  const blockedIngest = ingestion.ingestEvent(workspace.id, {
+  const blockedIngest = await ingestion.ingestEvent(workspace.id, {
     sourceId,
     sourceType: 'url_watcher',
     eventType: 'url',
@@ -414,9 +415,9 @@ test('Phase 2 Continuous: worker heartbeats, lease expiration, job timeout, and 
   const { db, auth, ingestion, worker, app } = createIsolatedAutomationEnv({
     defaultJobTimeoutMs: 30,
   });
-  const { workspace } = auth.createWorkspace({ label: 'Worker Lease Test' });
+  const { workspace } = await auth.createWorkspace({ label: 'Worker Lease Test' });
 
-  worker.start();
+  await worker.start();
   const healthRes = await invokeApp(app, { method: 'GET', url: '/api/worker/health' });
   assert.equal(healthRes.status, 200);
   assert.equal(healthRes.json().status, 'ok');
@@ -429,7 +430,7 @@ test('Phase 2 Continuous: worker heartbeats, lease expiration, job timeout, and 
   assert.equal(stoppedHealth.workers[0].status, 'stopped');
 
   // Reclaim expired lease
-  const ing = ingestion.ingestEvent(workspace.id, {
+  const ing = await ingestion.ingestEvent(workspace.id, {
     eventType: 'text',
     content: CRITICAL_SCAM_MSG,
     demoMode: true,
@@ -439,32 +440,32 @@ test('Phase 2 Continuous: worker heartbeats, lease expiration, job timeout, and 
     `UPDATE background_jobs SET status = 'running', lease_owner = 'dead-worker', lease_expires_at = ? WHERE id = ?`
   ).run(past, ing.jobId);
 
-  const reclaimed = worker.reclaimExpiredLeases();
+  const reclaimed = await worker.reclaimExpiredLeases();
   assert.equal(reclaimed, 1);
-  assert.equal(worker.listJobs(workspace.id)[0].status, 'retrying');
+  assert.equal((await worker.listJobs(workspace.id))[0].status, 'retrying');
 
   // Job timeout handling: hung agent triggers timeout -> retrying
   worker.stopping = false;
   await worker.processDueJobs({
     detective: () => new Promise(() => {}), // never resolves
   });
-  const afterTimeout = worker.listJobs(workspace.id)[0];
+  const afterTimeout = (await worker.listJobs(workspace.id))[0];
   assert.equal(afterTimeout.status, 'retrying');
   assert.ok(afterTimeout.last_error.includes('exceeded timeout'));
 });
 
 test('Phase 2 Continuous: deterministic AI pre-filter skips 3-agent LLM calls on benign routine text', async () => {
   const { auth, ingestion, worker, maintenance } = createIsolatedAutomationEnv();
-  const { workspace } = auth.createWorkspace({ label: 'PreFilter Test' });
+  const { workspace } = await auth.createWorkspace({ label: 'PreFilter Test' });
 
-  ingestion.ingestEvent(workspace.id, {
+  await ingestion.ingestEvent(workspace.id, {
     eventType: 'text',
     content: 'Reminder: team sync is at 3 PM in Conference Room B with your notebook.',
     demoMode: false,
   });
 
   await worker.processDueJobs();
-  const metrics = maintenance.getMetrics(workspace.id);
+  const metrics = await maintenance.getMetrics(workspace.id);
   assert.equal(metrics.totalInvestigations, 1);
   assert.equal(metrics.preFilteredInvestigations, 1);
 });
@@ -479,8 +480,8 @@ test('Phase 2 Continuous: source failure escalation, persistent notification del
   const maintenance = new DbMaintenanceService(db, tmpDir);
 
   try {
-    const { workspace } = auth.createWorkspace({ label: 'Source & Delivery Test' });
-    const { source } = ingestion.connectSource(workspace.id, {
+    const { workspace } = await auth.createWorkspace({ label: 'Source & Delivery Test' });
+    const { source } = await ingestion.connectSource(workspace.id, {
       sourceType: 'api_integration',
       label: 'Threat Feed API',
       config: { targetUrl: 'https://feeds.example.com/events' },
@@ -490,10 +491,10 @@ test('Phase 2 Continuous: source failure escalation, persistent notification del
     await ingestion.recordSourceSyncFailure(workspace.id, source.id, 'HTTP 503');
     await ingestion.recordSourceSyncFailure(workspace.id, source.id, 'HTTP 503');
     await ingestion.recordSourceSyncFailure(workspace.id, source.id, 'HTTP 503');
-    const updatedSrc = ingestion.listSources(workspace.id)[0];
+    const updatedSrc = (await ingestion.listSources(workspace.id))[0];
     assert.equal(updatedSrc.status, 'unavailable');
     assert.equal(updatedSrc.consecutiveFailures, 3);
-    assert.ok(notifier.list(workspace.id).notifications.some((n) => n.type === 'source_unavailable'));
+    assert.ok((await notifier.list(workspace.id)).notifications.some((n) => n.type === 'source_unavailable'));
 
     // Notification email delivery tracks provider confirmation honestly
     db.prepare(`UPDATE automation_settings SET email_notifications_enabled = 1 WHERE user_id = ?`).run(
@@ -518,7 +519,7 @@ test('Phase 2 Continuous: source failure escalation, persistent notification del
       });
       assert.equal(deliveredCount, 1);
       assert.equal(
-        notifier.getById(workspace.id, notifRes.notification.id).emailStatus,
+        (await notifier.getById(workspace.id, notifRes.notification.id)).emailStatus,
         'delivered'
       );
     } finally {
@@ -527,8 +528,8 @@ test('Phase 2 Continuous: source failure escalation, persistent notification del
     }
 
     // Integrity check & VACUUM INTO backup
-    assert.equal(maintenance.checkIntegrity().ok, true);
-    const backup = maintenance.createBackup();
+    assert.equal((await maintenance.checkIntegrity()).ok, true);
+    const backup = await maintenance.createBackup();
     assert.equal(backup.ok, true);
     assert.ok(fs.existsSync(path.join(tmpDir, backup.filename)));
   } finally {

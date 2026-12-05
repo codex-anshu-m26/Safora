@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DEFAULT_DB_PATH = path.resolve(__dirname, '../../data/safora.db');
+export const DEFAULT_DB_PATH = path.resolve(__dirname, '../../data/safora.db');
 
 export function createDatabase(dbPath = process.env.SAFORA_DB_PATH || DEFAULT_DB_PATH) {
   if (dbPath !== ':memory:') {
@@ -253,6 +253,104 @@ export function createDatabase(dbPath = process.env.SAFORA_DB_PATH || DEFAULT_DB
       acquired_at TEXT NOT NULL,
       expires_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS device_pairings (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT,
+      device_label TEXT NOT NULL,
+      companion_label TEXT,
+      companion_connected INTEGER NOT NULL DEFAULT 0,
+      claim_code_hash TEXT,
+      claim_expires_at TEXT,
+      claim_attempts INTEGER NOT NULL DEFAULT 0,
+      paired_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_device_pairings_workspace ON device_pairings(workspace_id, paired_at);
+    CREATE INDEX IF NOT EXISTS idx_device_pairings_status ON device_pairings(companion_connected, claim_expires_at);
+
+    CREATE TABLE IF NOT EXISTS device_tokens (
+      id TEXT PRIMARY KEY,
+      device_id TEXT NOT NULL,
+      workspace_id TEXT,
+      token_hash TEXT NOT NULL UNIQUE,
+      token_role TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      expires_at TEXT,
+      revoked_at TEXT,
+      last_used_at TEXT,
+      FOREIGN KEY (device_id) REFERENCES device_pairings(id) ON DELETE CASCADE,
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_device_tokens_device ON device_tokens(device_id, revoked_at);
+    CREATE INDEX IF NOT EXISTS idx_device_tokens_workspace ON device_tokens(workspace_id, revoked_at);
+
+    CREATE TABLE IF NOT EXISTS device_synced_scans (
+      id TEXT PRIMARY KEY,
+      device_id TEXT NOT NULL,
+      workspace_id TEXT,
+      scan_id TEXT NOT NULL,
+      source TEXT NOT NULL,
+      source_app TEXT,
+      status TEXT NOT NULL,
+      execution_mode TEXT NOT NULL,
+      concern_level TEXT NOT NULL,
+      incomplete_assessment INTEGER NOT NULL DEFAULT 0,
+      message_length INTEGER NOT NULL DEFAULT 0,
+      agent_statuses_json TEXT NOT NULL,
+      tool_count INTEGER NOT NULL DEFAULT 0,
+      review_rounds_count INTEGER NOT NULL DEFAULT 0,
+      error TEXT,
+      final_report_json TEXT,
+      created_at TEXT NOT NULL,
+      completed_at TEXT,
+      saved_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      FOREIGN KEY (device_id) REFERENCES device_pairings(id) ON DELETE CASCADE,
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_device_scans_unique ON device_synced_scans(device_id, scan_id);
+    CREATE INDEX IF NOT EXISTS idx_device_scans_list ON device_synced_scans(device_id, saved_at, created_at);
+    CREATE INDEX IF NOT EXISTS idx_device_scans_workspace ON device_synced_scans(workspace_id, saved_at);
+
+    CREATE TABLE IF NOT EXISTS interactive_scans (
+      id TEXT PRIMARY KEY,
+      workspace_id TEXT,
+      device_id TEXT,
+      access_token_hash TEXT NOT NULL,
+      owner_id TEXT,
+      status TEXT NOT NULL DEFAULT 'queued',
+      mode TEXT NOT NULL,
+      source TEXT NOT NULL DEFAULT 'web',
+      source_app TEXT,
+      model_used TEXT,
+      message_length INTEGER NOT NULL DEFAULT 0,
+      message_preview TEXT NOT NULL DEFAULT '',
+      plan_json TEXT NOT NULL,
+      agents_json TEXT NOT NULL,
+      tool_traces_json TEXT NOT NULL,
+      handoffs_json TEXT NOT NULL,
+      review_rounds_json TEXT NOT NULL,
+      current_round INTEGER NOT NULL DEFAULT 0,
+      max_rounds INTEGER NOT NULL DEFAULT 2,
+      partial_result INTEGER NOT NULL DEFAULT 0,
+      error TEXT,
+      final_report_json TEXT,
+      recoverable_provider_failure INTEGER NOT NULL DEFAULT 0,
+      provider_error_code TEXT,
+      retry_after_ms INTEGER NOT NULL DEFAULT 0,
+      checkpoint_state_json TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      completed_at TEXT,
+      expires_at TEXT,
+      FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE,
+      FOREIGN KEY (device_id) REFERENCES device_pairings(id) ON DELETE SET NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_interactive_scans_workspace ON interactive_scans(workspace_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_interactive_scans_device ON interactive_scans(device_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_interactive_scans_expires ON interactive_scans(status, completed_at, expires_at);
   `);
 
   // Non-destructive additive column migrations for existing SAFORA databases
@@ -280,4 +378,34 @@ export function createDatabase(dbPath = process.env.SAFORA_DB_PATH || DEFAULT_DB
   return db;
 }
 
-export const defaultDb = createDatabase();
+let _defaultDb = null;
+
+export function getDefaultDb() {
+  const driver = (process.env.DB_DRIVER || 'sqlite').trim().toLowerCase();
+  if (driver === 'postgres') {
+    throw new Error('SQLite defaultDb is disabled when DB_DRIVER=postgres.');
+  }
+  if (!_defaultDb) {
+    _defaultDb = createDatabase();
+  }
+  return _defaultDb;
+}
+
+export function closeDefaultDb() {
+  if (_defaultDb) {
+    _defaultDb.close();
+    _defaultDb = null;
+  }
+}
+
+// Lazy proxy preserves synchronous SQLite callers while preventing DB_DRIVER=postgres from opening safora.db on import
+export const defaultDb = new Proxy(
+  {},
+  {
+    get(_target, prop) {
+      const db = getDefaultDb();
+      const val = db[prop];
+      return typeof val === 'function' ? val.bind(db) : val;
+    },
+  }
+);

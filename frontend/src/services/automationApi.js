@@ -112,6 +112,11 @@ export const markAllNotificationsRead = () =>
 export const sendTestNotificationEmail = () =>
   apiRequest('/api/notifications/test-email', { method: 'POST' });
 
+export const retryNotificationDelivery = (deliveryId) =>
+  apiRequest(`/api/notifications/deliveries/${encodeURIComponent(deliveryId)}/retry`, {
+    method: 'POST',
+  });
+
 export const updateRetentionDays = (retentionDays) =>
   apiRequest('/api/auth/retention', { method: 'PATCH', body: { retentionDays } });
 
@@ -127,6 +132,17 @@ export const createDatabaseBackup = () =>
   apiRequest('/api/system/backup', { method: 'POST' });
 
 export const fetchWorkerHealth = () => apiRequest('/api/worker/health');
+
+export const fetchWorkspaceDevices = () => apiRequest('/api/devices');
+
+export const createWorkspaceDevicePairing = (deviceLabel = 'Web Companion Link') =>
+  apiRequest('/api/devices/pair', { method: 'POST', body: { deviceLabel } });
+
+export const fetchWorkspaceDeviceScans = (deviceId) =>
+  apiRequest(`/api/devices/${encodeURIComponent(deviceId)}/scans`);
+
+export const disconnectWorkspaceDevice = (deviceId) =>
+  apiRequest(`/api/devices/${encodeURIComponent(deviceId)}/disconnect`, { method: 'POST' });
 
 export function streamAutomationEvents(token, onEvent, onError) {
   if (!token) return () => {};

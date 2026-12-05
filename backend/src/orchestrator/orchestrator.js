@@ -7,6 +7,8 @@ import {
   runGuardianAgent,
 } from '../agents/agentDefinitions.js';
 import { getGeminiConfig } from '../services/geminiService.js';
+import { resolveAsyncDatabase } from '../db/databaseConfig.js';
+import { redactSensitiveText } from '../services/deviceSyncService.js';
 
 const MAX_REVIEW_ROUNDS = 2;
 const MAX_AGENT_RETRIES = 1;
@@ -88,24 +90,231 @@ function createInitialPlan() {
 }
 
 export class AnalysisOrchestrator {
-  constructor() {
-    this.jobs = new Map();
+  constructor({ db = null, jobTtlMs = JOB_TTL_MS, instanceId = randomUUID() } = {}) {
+    this._explicitDb = db ? resolveAsyncDatabase(db) : null;
+    this.jobTtlMs = jobTtlMs;
+    this.instanceId = instanceId;
+    this._activeJobs = new Map();
+    this._persistChains = new Map();
     this.emitter = new EventEmitter();
   }
 
-  createJob({
+  get db() {
+    return this._explicitDb || resolveAsyncDatabase(null);
+  }
+
+  set db(value) {
+    this._explicitDb = value ? resolveAsyncDatabase(value) : null;
+  }
+
+  setRuntimeDb(runtimeDb) {
+    this._explicitDb = runtimeDb ? resolveAsyncDatabase(runtimeDb) : null;
+  }
+
+  _stripPrivateFields(job) {
+    if (!job) return null;
+    const {
+      _rawMessage,
+      _simulateToolFailure,
+      _accessTokenHashHex,
+      _initialAccessToken,
+      _workspaceId,
+      _deviceId,
+      ...publicJob
+    } = job;
+    return structuredClone(publicJob);
+  }
+
+  _hydrateJobRow(row) {
+    if (!row) return null;
+    const parseJson = (raw, fallback) => {
+      if (!raw || typeof raw !== 'string') return fallback;
+      try {
+        return JSON.parse(raw);
+      } catch {
+        return fallback;
+      }
+    };
+    const job = {
+      id: row.id,
+      createdAt: row.created_at,
+      completedAt: row.completed_at || null,
+      status: row.status,
+      mode: row.mode,
+      source: row.source || 'web',
+      sourceApp: row.source_app || null,
+      modelUsed: row.model_used || null,
+      messageLength: Number(row.message_length || 0),
+      messagePreview: row.message_preview || '',
+      plan: parseJson(row.plan_json, createInitialPlan()),
+      agents: parseJson(row.agents_json, {}),
+      toolTraces: parseJson(row.tool_traces_json, []),
+      handoffs: parseJson(row.handoffs_json, []),
+      reviewRounds: parseJson(row.review_rounds_json, []),
+      currentRound: Number(row.current_round || 0),
+      maxRounds: Number(row.max_rounds || MAX_REVIEW_ROUNDS),
+      partialResult: Boolean(row.partial_result),
+      error: row.error || null,
+      finalReport: parseJson(row.final_report_json, null),
+    };
+    if (row.recoverable_provider_failure) {
+      job.recoverableProviderFailure = true;
+      job.providerErrorCode = row.provider_error_code || null;
+      job.retryAfterMs = Number(row.retry_after_ms || 0);
+      job.checkpointState = parseJson(row.checkpoint_state_json, null);
+    }
+    return job;
+  }
+
+  _enqueuePersist(jobId, task) {
+    const prev = this._persistChains.get(jobId) || Promise.resolve();
+    const next = prev.then(task, task);
+    const tail = next.catch(() => {});
+    this._persistChains.set(jobId, tail);
+    return next;
+  }
+
+  async _flushPersistence(jobId) {
+    const chain = this._persistChains.get(jobId);
+    if (chain) {
+      await chain;
+      if (this._persistChains.get(jobId) === chain) {
+        this._persistChains.delete(jobId);
+      }
+    }
+  }
+
+  _persistJob(job, { isInsert = false } = {}) {
+    const snapshot = this._stripPrivateFields(job);
+    const nowIso = new Date().toISOString();
+    const expiresAt =
+      job.completedAt || snapshot.status === 'completed' || snapshot.status === 'failed' || snapshot.status === 'incomplete'
+        ? new Date(Date.now() + this.jobTtlMs).toISOString()
+        : new Date(Date.now() + Math.max(this.jobTtlMs, 30 * 60 * 1000)).toISOString();
+
+    return this._enqueuePersist(job.id, async () => {
+      if (isInsert) {
+        await this.db.withTransaction(async (tx) => {
+          await tx.run(
+            `DELETE FROM interactive_scans
+             WHERE status IN ('completed', 'failed', 'incomplete')
+               AND expires_at IS NOT NULL
+               AND expires_at < ?`,
+            [nowIso]
+          );
+
+          await tx.run(
+            `INSERT INTO interactive_scans
+             (id, workspace_id, device_id, access_token_hash, owner_id, status, mode, source, source_app,
+              model_used, message_length, message_preview, plan_json, agents_json, tool_traces_json,
+              handoffs_json, review_rounds_json, current_round, max_rounds, partial_result, error,
+              final_report_json, recoverable_provider_failure, provider_error_code, retry_after_ms,
+              checkpoint_state_json, created_at, updated_at, completed_at, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              snapshot.id,
+              job._workspaceId || null,
+              job._deviceId || null,
+              job._accessTokenHashHex,
+              this.instanceId,
+              snapshot.status,
+              snapshot.mode,
+              snapshot.source,
+              snapshot.sourceApp || null,
+              snapshot.modelUsed || null,
+              snapshot.messageLength,
+              snapshot.messagePreview,
+              JSON.stringify(snapshot.plan),
+              JSON.stringify(snapshot.agents),
+              JSON.stringify(snapshot.toolTraces),
+              JSON.stringify(snapshot.handoffs),
+              JSON.stringify(snapshot.reviewRounds),
+              snapshot.currentRound,
+              snapshot.maxRounds,
+              snapshot.partialResult ? 1 : 0,
+              snapshot.error || null,
+              snapshot.finalReport ? JSON.stringify(snapshot.finalReport) : null,
+              snapshot.recoverableProviderFailure ? 1 : 0,
+              snapshot.providerErrorCode || null,
+              Number(snapshot.retryAfterMs || 0),
+              snapshot.checkpointState ? JSON.stringify(snapshot.checkpointState) : null,
+              snapshot.createdAt,
+              nowIso,
+              snapshot.completedAt || null,
+              expiresAt,
+            ]
+          );
+        });
+        return;
+      }
+
+      await this.db.run(
+        `UPDATE interactive_scans
+         SET status = ?,
+             mode = ?,
+             model_used = ?,
+             plan_json = ?,
+             agents_json = ?,
+             tool_traces_json = ?,
+             handoffs_json = ?,
+             review_rounds_json = ?,
+             current_round = ?,
+             partial_result = ?,
+             error = ?,
+             final_report_json = ?,
+             recoverable_provider_failure = ?,
+             provider_error_code = ?,
+             retry_after_ms = ?,
+             checkpoint_state_json = ?,
+             updated_at = ?,
+             completed_at = ?,
+             expires_at = ?
+         WHERE id = ?`,
+        [
+          snapshot.status,
+          snapshot.mode,
+          snapshot.modelUsed || null,
+          JSON.stringify(snapshot.plan),
+          JSON.stringify(snapshot.agents),
+          JSON.stringify(snapshot.toolTraces),
+          JSON.stringify(snapshot.handoffs),
+          JSON.stringify(snapshot.reviewRounds),
+          snapshot.currentRound,
+          snapshot.partialResult ? 1 : 0,
+          snapshot.error || null,
+          snapshot.finalReport ? JSON.stringify(snapshot.finalReport) : null,
+          snapshot.recoverableProviderFailure ? 1 : 0,
+          snapshot.providerErrorCode || null,
+          Number(snapshot.retryAfterMs || 0),
+          snapshot.checkpointState ? JSON.stringify(snapshot.checkpointState) : null,
+          nowIso,
+          snapshot.completedAt || null,
+          expiresAt,
+          snapshot.id,
+        ]
+      );
+    });
+  }
+
+  async createJob({
     message,
     demoMode = false,
     simulateToolFailure = false,
     source = 'web',
     sourceApp = null,
+    workspaceId = null,
+    deviceId = null,
   }) {
     const id = randomUUID();
     const accessToken = randomBytes(32).toString('hex');
-    const accessTokenHash = createHash('sha256').update(accessToken).digest();
+    const accessTokenHashHex = createHash('sha256').update(accessToken).digest('hex');
     const gemini = getGeminiConfig();
 
     const mode = demoMode ? 'demo' : gemini.isConfigured ? 'live' : 'unavailable';
+    const cleanWorkspaceId =
+      typeof workspaceId === 'string' && workspaceId.trim() ? workspaceId.trim() : null;
+    const cleanDeviceId =
+      typeof deviceId === 'string' && deviceId.trim() ? deviceId.trim() : null;
 
     const job = {
       id,
@@ -117,7 +326,8 @@ export class AnalysisOrchestrator {
       sourceApp,
       modelUsed: mode === 'live' ? gemini.model : mode === 'demo' ? 'demo-deterministic-fallback' : null,
       messageLength: message.length,
-      messagePreview: message.slice(0, 120),
+      // Data minimization & PII protection: never store unredacted raw message text in DB
+      messagePreview: redactSensitiveText(message.slice(0, 120)),
       plan: createInitialPlan(),
       agents: {
         detective: {
@@ -158,30 +368,21 @@ export class AnalysisOrchestrator {
       finalReport: null,
       _rawMessage: message,
       _simulateToolFailure: simulateToolFailure,
-      _accessTokenHash: accessTokenHash,
+      _accessTokenHashHex: accessTokenHashHex,
       _initialAccessToken: accessToken,
+      _workspaceId: cleanWorkspaceId,
+      _deviceId: cleanDeviceId,
     };
 
-    this.jobs.set(id, job);
-    // Prune expired completed jobs (30m TTL) and keep at most 50 jobs in memory
-    const nowMs = Date.now();
-    for (const [existingId, existingJob] of this.jobs.entries()) {
-      if (existingId !== id && existingJob.completedAt) {
-        const age = nowMs - new Date(existingJob.completedAt).getTime();
-        if (age > JOB_TTL_MS) this.jobs.delete(existingId);
-      }
-    }
-    if (this.jobs.size > 50) {
-      const oldestKey = this.jobs.keys().next().value;
-      if (oldestKey) this.jobs.delete(oldestKey);
-    }
+    this._activeJobs.set(id, job);
+    await this._persistJob(job, { isInsert: true });
 
-    return this.getPublicJob(id);
+    return this._stripPrivateFields(job);
   }
 
-  createAuthorizedJob(options) {
-    const job = this.createJob(options);
-    const internal = this.jobs.get(job.id);
+  async createAuthorizedJob(options) {
+    const job = await this.createJob(options);
+    const internal = this._activeJobs.get(job.id);
     const accessToken = internal?._initialAccessToken || null;
     if (internal) {
       delete internal._initialAccessToken;
@@ -189,32 +390,97 @@ export class AnalysisOrchestrator {
     return { job, accessToken };
   }
 
-  verifyAccess(id, candidateToken) {
+  async verifyAccess(id, candidateToken, { workspaceId = null } = {}) {
     if (typeof id !== 'string' || typeof candidateToken !== 'string' || candidateToken.length === 0) {
       return false;
     }
-    const job = this.jobs.get(id);
-    if (!job || !Buffer.isBuffer(job._accessTokenHash)) {
+
+    const cleanWorkspaceId =
+      typeof workspaceId === 'string' && workspaceId.trim() ? workspaceId.trim() : null;
+
+    const row = cleanWorkspaceId
+      ? await this.db.get(
+          `SELECT id, access_token_hash FROM interactive_scans WHERE id = ? AND workspace_id = ?`,
+          [id, cleanWorkspaceId]
+        )
+      : await this.db.get(`SELECT id, access_token_hash FROM interactive_scans WHERE id = ?`, [id]);
+
+    if (!row || !/^[0-9a-f]{64}$/i.test(String(row.access_token_hash || ''))) {
       return false;
     }
     const candidateHash = createHash('sha256').update(candidateToken).digest();
-    if (candidateHash.length !== job._accessTokenHash.length) {
+    const storedHash = Buffer.from(row.access_token_hash, 'hex');
+    if (candidateHash.length !== storedHash.length) {
       return false;
     }
-    return timingSafeEqual(candidateHash, job._accessTokenHash);
+    return timingSafeEqual(candidateHash, storedHash);
   }
 
-  getPublicJob(id) {
-    const job = this.jobs.get(id);
-    if (!job) return null;
-    const {
-      _rawMessage,
-      _simulateToolFailure,
-      _accessTokenHash,
-      _initialAccessToken,
-      ...publicJob
-    } = job;
-    return structuredClone(publicJob);
+  async getPublicJob(id, { workspaceId = null } = {}) {
+    if (typeof id !== 'string' || !id.trim()) return null;
+    const cleanWorkspaceId =
+      typeof workspaceId === 'string' && workspaceId.trim() ? workspaceId.trim() : null;
+
+    const active = this._activeJobs.get(id);
+    if (active) {
+      if (cleanWorkspaceId && active._workspaceId !== cleanWorkspaceId) {
+        return null;
+      }
+      return this._stripPrivateFields(active);
+    }
+
+    const row = cleanWorkspaceId
+      ? await this.db.get(`SELECT * FROM interactive_scans WHERE id = ? AND workspace_id = ?`, [
+          id,
+          cleanWorkspaceId,
+        ])
+      : await this.db.get(`SELECT * FROM interactive_scans WHERE id = ?`, [id]);
+
+    return this._hydrateJobRow(row);
+  }
+
+  async listWorkspaceScans(workspaceId, { limit = 30 } = {}) {
+    if (typeof workspaceId !== 'string' || !workspaceId.trim()) return [];
+    const safeLimit = Math.min(Math.max(1, Number(limit) || 30), 100);
+    const rows = await this.db.all(
+      `SELECT * FROM interactive_scans
+       WHERE workspace_id = ?
+       ORDER BY created_at DESC
+       LIMIT ?`,
+      [workspaceId.trim(), safeLimit]
+    );
+    return rows.map((row) => this._hydrateJobRow(row));
+  }
+
+  async recoverInterruptedScans({ staleMs = 60000, force = false } = {}) {
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const staleBeforeIso = new Date(nowMs - Math.max(0, staleMs)).toISOString();
+
+    const rows = await this.db.all(
+      `SELECT id, status, updated_at, owner_id FROM interactive_scans
+       WHERE status IN ('queued', 'running')`,
+      []
+    );
+
+    let recoveredCount = 0;
+    for (const row of rows) {
+      if (this._activeJobs.has(row.id)) continue;
+      if (!force && row.updated_at && row.updated_at > staleBeforeIso) continue;
+
+      const res = await this.db.run(
+        `UPDATE interactive_scans
+         SET status = 'failed',
+             partial_result = 1,
+             error = 'Interactive scan was interrupted by a backend restart before completion. Re-submit the message to analyze again.',
+             updated_at = ?,
+             completed_at = ?
+         WHERE id = ? AND status IN ('queued', 'running')`,
+        [nowIso, nowIso, row.id]
+      );
+      if (res.changes > 0) recoveredCount++;
+    }
+    return { recoveredCount };
   }
 
   subscribe(id, listener) {
@@ -224,10 +490,11 @@ export class AnalysisOrchestrator {
   }
 
   _emit(id) {
-    const snapshot = this.getPublicJob(id);
-    if (snapshot) {
-      this.emitter.emit(`job:${id}`, snapshot);
-    }
+    const active = this._activeJobs.get(id);
+    if (!active) return;
+    const snapshot = this._stripPrivateFields(active);
+    this._persistJob(active).catch(() => {});
+    this.emitter.emit(`job:${id}`, snapshot);
   }
 
   _setStepStatus(job, stepId, status, detailOverride = null) {
@@ -330,85 +597,104 @@ export class AnalysisOrchestrator {
   }
 
   async runJob(id, overrides = {}) {
-    const job = this.jobs.get(id);
-    if (!job) throw new Error(`Job ${id} not found.`);
-
-    const agents = {
-      detective: overrides.detective || runDetectiveAgent,
-      evidence: overrides.evidence || runEvidenceAgent,
-      guardian: overrides.guardian || runGuardianAgent,
-    };
-    const toolExecutor = overrides.executeTool || executeRegisteredTool;
-
-    const message = job._rawMessage;
-    const mode = overrides.mode || job.mode;
-    const workspaceId = overrides.workspaceId || 'global';
-    const eventId = overrides.eventId || job.id;
-    const geminiClient = overrides.geminiClient || null;
-    const resumeState = overrides.resumeState || null;
-    const deferOnProviderFailure = Boolean(overrides.deferOnProviderFailure);
-
-    job.status = 'running';
-    this._setStepStatus(job, 'plan', 'running');
-
-    if (mode === 'unavailable') {
-      const errMsg =
-        'Gemini API key is not configured on the backend. Configure GEMINI_API_KEY or run in visibly labeled Demo Mode.';
-      this._setStepStatus(job, 'plan', 'failed', errMsg);
-      job.status = 'failed';
-      job.error = errMsg;
-      job.completedAt = new Date().toISOString();
-      this._emit(job.id);
-      return this.getPublicJob(id);
+    const job = this._activeJobs.get(id);
+    if (!job) {
+      const stored = await this.getPublicJob(id);
+      if (stored) {
+        throw new Error(`Job ${id} cannot be started again (status=${stored.status}).`);
+      }
+      throw new Error(`Job ${id} not found.`);
     }
 
-    this._setStepStatus(
-      job,
-      'plan',
-      'completed',
-      `Execution mode: ${mode === 'live' ? `Live Gemini (${job.modelUsed})` : 'Visibly Labeled Demo Fallback'}.`
+    await this._flushPersistence(id);
+    const claimRes = await this.db.run(
+      `UPDATE interactive_scans
+       SET status = 'running', owner_id = ?, updated_at = ?
+       WHERE id = ? AND status = 'queued'`,
+      [this.instanceId, new Date().toISOString(), id]
     );
-
-    let detectiveOutput = resumeState?.detectiveOutput || null;
-    let signalToolOutput = resumeState?.signalToolOutput || null;
-    let guidanceToolOutput = resumeState?.guidanceToolOutput || null;
-    let evidenceOutput = resumeState?.evidenceOutput || null;
-    let guardianOutput = resumeState?.guardianOutput || null;
-    if (Array.isArray(resumeState?.toolTraces) && resumeState.toolTraces.length > 0) {
-      job.toolTraces = structuredClone(resumeState.toolTraces);
-    }
-    if (Array.isArray(resumeState?.handoffs) && resumeState.handoffs.length > 0) {
-      job.handoffs = structuredClone(resumeState.handoffs);
-    }
-    if (Array.isArray(resumeState?.reviewRounds) && resumeState.reviewRounds.length > 0) {
-      job.reviewRounds = structuredClone(resumeState.reviewRounds);
+    if (!claimRes.changes) {
+      throw new Error(`Job ${id} is already running or completed.`);
     }
 
-    const buildCheckpoint = () => ({
-      detectiveOutput: detectiveOutput ? structuredClone(detectiveOutput) : null,
-      signalToolOutput: signalToolOutput ? structuredClone(signalToolOutput) : null,
-      guidanceToolOutput: guidanceToolOutput ? structuredClone(guidanceToolOutput) : null,
-      evidenceOutput: evidenceOutput ? structuredClone(evidenceOutput) : null,
-      guardianOutput: guardianOutput ? structuredClone(guardianOutput) : null,
-      toolTraces: structuredClone(job.toolTraces),
-      handoffs: structuredClone(job.handoffs),
-      reviewRounds: structuredClone(job.reviewRounds),
-      agents: structuredClone(job.agents),
-    });
+    let detectiveOutput = overrides.resumeState?.detectiveOutput || null;
+    let signalToolOutput = overrides.resumeState?.signalToolOutput || null;
+    let guidanceToolOutput = overrides.resumeState?.guidanceToolOutput || null;
+    let evidenceOutput = overrides.resumeState?.evidenceOutput || null;
+    let guardianOutput = overrides.resumeState?.guardianOutput || null;
 
-    const deferProviderFailure = (err) => {
-      job.recoverableProviderFailure = true;
-      job.providerErrorCode = err?.code || 'GEMINI_UNAVAILABLE';
-      job.retryAfterMs = Number(err?.retryAfterMs || 0);
-      job.checkpointState = buildCheckpoint();
-      job.error = err?.message || 'AI provider temporarily unavailable.';
-      job.status = 'failed';
-      job.completedAt = new Date().toISOString();
-      this._emit(job.id);
-      return this.getPublicJob(id);
-    };
+    try {
+      const agents = {
+        detective: overrides.detective || runDetectiveAgent,
+        evidence: overrides.evidence || runEvidenceAgent,
+        guardian: overrides.guardian || runGuardianAgent,
+      };
+      const toolExecutor = overrides.executeTool || executeRegisteredTool;
 
-    const agentFailures = [];
+      const message = job._rawMessage;
+      const mode = overrides.mode || job.mode;
+      const workspaceId = overrides.workspaceId || job._workspaceId || 'global';
+      const eventId = overrides.eventId || job.id;
+      const geminiClient = overrides.geminiClient || null;
+      const resumeState = overrides.resumeState || null;
+      const deferOnProviderFailure = Boolean(overrides.deferOnProviderFailure);
+
+      job.status = 'running';
+      this._setStepStatus(job, 'plan', 'running');
+
+      if (mode === 'unavailable') {
+        const errMsg =
+          'Gemini API key is not configured on the backend. Configure GEMINI_API_KEY or run in visibly labeled Demo Mode.';
+        this._setStepStatus(job, 'plan', 'failed', errMsg);
+        job.status = 'failed';
+        job.error = errMsg;
+        job.completedAt = new Date().toISOString();
+        this._emit(job.id);
+        return await this.getPublicJob(id);
+      }
+
+      this._setStepStatus(
+        job,
+        'plan',
+        'completed',
+        `Execution mode: ${mode === 'live' ? `Live Gemini (${job.modelUsed})` : 'Visibly Labeled Demo Fallback'}.`
+      );
+
+      if (Array.isArray(resumeState?.toolTraces) && resumeState.toolTraces.length > 0) {
+        job.toolTraces = structuredClone(resumeState.toolTraces);
+      }
+      if (Array.isArray(resumeState?.handoffs) && resumeState.handoffs.length > 0) {
+        job.handoffs = structuredClone(resumeState.handoffs);
+      }
+      if (Array.isArray(resumeState?.reviewRounds) && resumeState.reviewRounds.length > 0) {
+        job.reviewRounds = structuredClone(resumeState.reviewRounds);
+      }
+
+      const buildCheckpoint = () => ({
+        detectiveOutput: detectiveOutput ? structuredClone(detectiveOutput) : null,
+        signalToolOutput: signalToolOutput ? structuredClone(signalToolOutput) : null,
+        guidanceToolOutput: guidanceToolOutput ? structuredClone(guidanceToolOutput) : null,
+        evidenceOutput: evidenceOutput ? structuredClone(evidenceOutput) : null,
+        guardianOutput: guardianOutput ? structuredClone(guardianOutput) : null,
+        toolTraces: structuredClone(job.toolTraces),
+        handoffs: structuredClone(job.handoffs),
+        reviewRounds: structuredClone(job.reviewRounds),
+        agents: structuredClone(job.agents),
+      });
+
+      const deferProviderFailure = async (err) => {
+        job.recoverableProviderFailure = true;
+        job.providerErrorCode = err?.code || 'GEMINI_UNAVAILABLE';
+        job.retryAfterMs = Number(err?.retryAfterMs || 0);
+        job.checkpointState = buildCheckpoint();
+        job.error = err?.message || 'AI provider temporarily unavailable.';
+        job.status = 'failed';
+        job.completedAt = new Date().toISOString();
+        this._emit(job.id);
+        return await this.getPublicJob(id);
+      };
+
+      const agentFailures = [];
 
     try {
       // STEP 1: DETECTIVE (skip if restored from checkpoint)
@@ -483,7 +769,7 @@ export class AnalysisOrchestrator {
               job.toolTraces.push(guideRes.trace);
               if (guideRes.ok) guidanceToolOutput = guideRes.output;
             }
-            return deferProviderFailure(detErr);
+            return await deferProviderFailure(detErr);
           }
         }
       }
@@ -584,7 +870,7 @@ export class AnalysisOrchestrator {
           job.status = 'completed';
           job.completedAt = new Date().toISOString();
           this._emit(job.id);
-          return this.getPublicJob(id);
+          return await this.getPublicJob(id);
         }
         throw new Error(failureSummary);
       }
@@ -646,7 +932,7 @@ export class AnalysisOrchestrator {
           this._setStepStatus(job, 'evidence', 'failed', msg);
 
           if (deferOnProviderFailure && this._isProviderDeferrableError(evErr)) {
-            return deferProviderFailure(evErr);
+            return await deferProviderFailure(evErr);
           }
 
           // Return honest partial report preserving Detective + Tool outputs
@@ -664,7 +950,7 @@ export class AnalysisOrchestrator {
           job.status = 'completed';
           job.completedAt = new Date().toISOString();
           this._emit(job.id);
-          return this.getPublicJob(id);
+          return await this.getPublicJob(id);
         }
       }
 
@@ -864,7 +1150,7 @@ export class AnalysisOrchestrator {
         this._setStepStatus(job, 'guardian', 'failed', msg);
 
         if (deferOnProviderFailure && this._isProviderDeferrableError(guardErr)) {
-          return deferProviderFailure(guardErr);
+          return await deferProviderFailure(guardErr);
         }
 
         this._setStepStatus(job, 'finalize', 'running');
@@ -881,7 +1167,7 @@ export class AnalysisOrchestrator {
         job.status = 'completed';
         job.completedAt = new Date().toISOString();
         this._emit(job.id);
-        return this.getPublicJob(id);
+        return await this.getPublicJob(id);
       }
 
       this._setStepStatus(
@@ -909,7 +1195,7 @@ export class AnalysisOrchestrator {
       job.status = 'completed';
       job.completedAt = new Date().toISOString();
       this._emit(job.id);
-      return this.getPublicJob(id);
+      return await this.getPublicJob(id);
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : 'Unexpected orchestrator error.';
       job.error = errMsg;
@@ -946,7 +1232,12 @@ export class AnalysisOrchestrator {
       job.status = 'failed';
       job.completedAt = new Date().toISOString();
       this._emit(job.id);
-      return this.getPublicJob(id);
+      return await this.getPublicJob(id);
+    }
+    } finally {
+      delete job._rawMessage;
+      await this._flushPersistence(id).catch(() => {});
+      this._activeJobs.delete(id);
     }
   }
 
@@ -1287,85 +1578,100 @@ export class AnalysisOrchestrator {
     message,
     source = 'manual',
     sourceApp = null,
+    workspaceId = null,
     checkpointState = null,
     errMsg = 'AI provider temporarily unavailable.',
     executeTool = executeRegisteredTool,
   }) {
-    const publicCreated = this.createJob({ message, demoMode: false, source, sourceApp });
-    const job = this.jobs.get(publicCreated.id);
-    job.mode = 'deterministic_fallback';
-    job.modelUsed = 'deterministic-tools-fallback';
-    job.partialResult = true;
-    job.error = errMsg;
+    const publicCreated = await this.createJob({
+      message,
+      demoMode: false,
+      source,
+      sourceApp,
+      workspaceId,
+    });
+    const job = this._activeJobs.get(publicCreated.id);
+    try {
+      job.mode = 'deterministic_fallback';
+      job.modelUsed = 'deterministic-tools-fallback';
+      job.partialResult = true;
+      job.error = errMsg;
 
-    let detectiveOutput = checkpointState?.detectiveOutput || null;
-    let evidenceOutput = checkpointState?.evidenceOutput || null;
-    let signalToolOutput = checkpointState?.signalToolOutput || null;
-    let guidanceToolOutput = checkpointState?.guidanceToolOutput || null;
-    if (Array.isArray(checkpointState?.toolTraces)) {
-      job.toolTraces = structuredClone(checkpointState.toolTraces);
-    }
-    if (Array.isArray(checkpointState?.handoffs)) {
-      job.handoffs = structuredClone(checkpointState.handoffs);
-    }
-    if (Array.isArray(checkpointState?.reviewRounds)) {
-      job.reviewRounds = structuredClone(checkpointState.reviewRounds);
-    }
-    if (checkpointState?.agents) {
-      for (const k of ['detective', 'evidence', 'guardian']) {
-        if (checkpointState.agents[k]) {
-          job.agents[k] = structuredClone(checkpointState.agents[k]);
+      let detectiveOutput = checkpointState?.detectiveOutput || null;
+      let evidenceOutput = checkpointState?.evidenceOutput || null;
+      let signalToolOutput = checkpointState?.signalToolOutput || null;
+      let guidanceToolOutput = checkpointState?.guidanceToolOutput || null;
+      if (Array.isArray(checkpointState?.toolTraces)) {
+        job.toolTraces = structuredClone(checkpointState.toolTraces);
+      }
+      if (Array.isArray(checkpointState?.handoffs)) {
+        job.handoffs = structuredClone(checkpointState.handoffs);
+      }
+      if (Array.isArray(checkpointState?.reviewRounds)) {
+        job.reviewRounds = structuredClone(checkpointState.reviewRounds);
+      }
+      if (checkpointState?.agents) {
+        for (const k of ['detective', 'evidence', 'guardian']) {
+          if (checkpointState.agents[k]) {
+            job.agents[k] = structuredClone(checkpointState.agents[k]);
+          }
         }
       }
-    }
 
-    if (!signalToolOutput) {
-      const sigRes = await executeTool({
-        toolName: 'analyzeMessageSignals',
-        requestingAgent: 'Deterministic Fallback Pipeline',
-        input: { message },
+      if (!signalToolOutput) {
+        const sigRes = await executeTool({
+          toolName: 'analyzeMessageSignals',
+          requestingAgent: 'Deterministic Fallback Pipeline',
+          input: { message },
+        });
+        job.toolTraces.push(sigRes.trace);
+        if (sigRes.ok) signalToolOutput = sigRes.output;
+      }
+
+      if (!guidanceToolOutput) {
+        const guideRes = await executeTool({
+          toolName: 'lookupSafetyGuidance',
+          requestingAgent: 'Deterministic Fallback Pipeline',
+          input: { categories: signalToolOutput?.detectedCategories || [], message },
+        });
+        job.toolTraces.push(guideRes.trace);
+        if (guideRes.ok) guidanceToolOutput = guideRes.output;
+      }
+
+      if (!detectiveOutput && job.agents.detective.status !== 'failed') {
+        job.agents.detective.status = 'failed';
+        job.agents.detective.error = errMsg;
+        job.agents.detective.activity = `Skipped/unavailable: ${errMsg}`;
+      }
+      if (!evidenceOutput && job.agents.evidence.status !== 'failed') {
+        job.agents.evidence.status = 'failed';
+        job.agents.evidence.error = errMsg;
+        job.agents.evidence.activity = `Skipped/unavailable: ${errMsg}`;
+      }
+      if (job.agents.guardian.status !== 'completed' && job.agents.guardian.status !== 'failed') {
+        job.agents.guardian.status = 'failed';
+        job.agents.guardian.error = errMsg;
+        job.agents.guardian.activity = `Skipped/unavailable: ${errMsg}`;
+      }
+
+      job.finalReport = this._buildPartialReport({
+        job,
+        detectiveOutput,
+        evidenceOutput,
+        signalToolOutput,
+        guidanceToolOutput,
+        errMsg,
       });
-      job.toolTraces.push(sigRes.trace);
-      if (sigRes.ok) signalToolOutput = sigRes.output;
+      job.status = 'incomplete';
+      job.completedAt = new Date().toISOString();
+      await this._persistJob(job);
+      await this._flushPersistence(job.id);
+      return await this.getPublicJob(job.id);
+    } finally {
+      delete job._rawMessage;
+      await this._flushPersistence(job.id).catch(() => {});
+      this._activeJobs.delete(job.id);
     }
-
-    if (!guidanceToolOutput) {
-      const guideRes = await executeTool({
-        toolName: 'lookupSafetyGuidance',
-        requestingAgent: 'Deterministic Fallback Pipeline',
-        input: { categories: signalToolOutput?.detectedCategories || [], message },
-      });
-      job.toolTraces.push(guideRes.trace);
-      if (guideRes.ok) guidanceToolOutput = guideRes.output;
-    }
-
-    if (!detectiveOutput && job.agents.detective.status !== 'failed') {
-      job.agents.detective.status = 'failed';
-      job.agents.detective.error = errMsg;
-      job.agents.detective.activity = `Skipped/unavailable: ${errMsg}`;
-    }
-    if (!evidenceOutput && job.agents.evidence.status !== 'failed') {
-      job.agents.evidence.status = 'failed';
-      job.agents.evidence.error = errMsg;
-      job.agents.evidence.activity = `Skipped/unavailable: ${errMsg}`;
-    }
-    if (job.agents.guardian.status !== 'completed' && job.agents.guardian.status !== 'failed') {
-      job.agents.guardian.status = 'failed';
-      job.agents.guardian.error = errMsg;
-      job.agents.guardian.activity = `Skipped/unavailable: ${errMsg}`;
-    }
-
-    job.finalReport = this._buildPartialReport({
-      job,
-      detectiveOutput,
-      evidenceOutput,
-      signalToolOutput,
-      guidanceToolOutput,
-      errMsg,
-    });
-    job.status = 'incomplete';
-    job.completedAt = new Date().toISOString();
-    return this.getPublicJob(job.id);
   }
 }
 

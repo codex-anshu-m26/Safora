@@ -1,4 +1,4 @@
-import { defaultDb } from '../db/database.js';
+import { resolveAsyncDatabase } from '../db/databaseConfig.js';
 import { logEvent } from '../utils/logger.js';
 
 const DEFAULT_TIMEOUT_MS = Number(process.env.AGENT_TIMEOUT_MS || 25000);
@@ -90,7 +90,9 @@ export class GeminiClientManager {
     circuitFailureThreshold = Number(process.env.GEMINI_CIRCUIT_FAILURE_THRESHOLD || 3),
     circuitCooldownMs = Number(process.env.GEMINI_CIRCUIT_COOLDOWN_MS || 60000),
   } = {}) {
-    this.db = db;
+    this.db = db ? resolveAsyncDatabase(db) : null;
+    this._persistTail = Promise.resolve();
+    this._loadPromise = null;
     this.fetchFn = fetchFn;
     this.nowFn = nowFn;
     this.sleepFn = sleepFn;
@@ -129,22 +131,32 @@ export class GeminiClientManager {
     this._lastTripReason = null;
 
     if (this.db) {
-      this._loadStateFromDb();
+      this._loadPromise = this._loadStateFromDb().catch(() => {});
     }
+  }
+
+  async initializePersistence(db = null) {
+    this.db = resolveAsyncDatabase(db);
+    await this._loadStateFromDb();
   }
 
   attachDb(db) {
-    if (db && this.db !== db) {
-      this.db = db;
-      this._loadStateFromDb();
+    const resolved = db ? resolveAsyncDatabase(db) : null;
+    if (resolved && this.db !== resolved) {
+      this.db = resolved;
+      this._loadPromise = this._loadStateFromDb().catch(() => {});
     }
+    return this._loadPromise;
   }
 
-  _loadStateFromDb() {
+  async flushPersistence() {
+    await this._persistTail;
+  }
+
+  async _loadStateFromDb() {
+    if (!this.db || typeof this.db.get !== 'function') return;
     try {
-      const row = this.db
-        .prepare(`SELECT * FROM provider_health WHERE provider = 'gemini'`)
-        .get();
+      const row = await this.db.get(`SELECT * FROM provider_health WHERE provider = 'gemini'`);
       if (!row) return;
       this.circuitState = row.circuit_state || 'closed';
       this.consecutiveFailures = Number(row.consecutive_failures || 0);
@@ -157,50 +169,46 @@ export class GeminiClientManager {
       this.lastSuccessAt = row.last_success_at || null;
       this.lastError = row.last_error || null;
     } catch {
-      // Table may not exist in ephemeral non-SQLite contexts
+      // Table may not exist in ephemeral contexts
     }
   }
 
   _persistState() {
-    if (!this.db) return;
-    try {
-      const status = this.getStatus().providerStatus;
-      this.db
-        .prepare(
-          `INSERT INTO provider_health
-           (provider, status, circuit_state, consecutive_failures, rate_limit_events, quota_exhausted_events, network_errors, last_rate_limit_at, opened_at, next_retry_at, last_success_at, last_error, updated_at)
-           VALUES ('gemini', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(provider) DO UPDATE SET
-             status = excluded.status,
-             circuit_state = excluded.circuit_state,
-             consecutive_failures = excluded.consecutive_failures,
-             rate_limit_events = excluded.rate_limit_events,
-             quota_exhausted_events = excluded.quota_exhausted_events,
-             network_errors = excluded.network_errors,
-             last_rate_limit_at = excluded.last_rate_limit_at,
-             opened_at = excluded.opened_at,
-             next_retry_at = excluded.next_retry_at,
-             last_success_at = excluded.last_success_at,
-             last_error = excluded.last_error,
-             updated_at = excluded.updated_at`
-        )
-        .run(
-          status,
-          this.circuitState,
-          this.consecutiveFailures,
-          this.rateLimitEventsCount,
-          this.quotaExhaustedCount,
-          this.networkErrorCount,
-          this.lastRateLimitAt,
-          this.openedAt,
-          this.nextRetryAt,
-          this.lastSuccessAt,
-          this.lastError,
-          new Date(this.nowFn()).toISOString()
-        );
-    } catch {
-      // Ignore persistence failures on shutdown
-    }
+    if (!this.db || typeof this.db.run !== 'function') return;
+    const status = this.getStatus().providerStatus;
+    const params = [
+      status,
+      this.circuitState,
+      this.consecutiveFailures,
+      this.rateLimitEventsCount,
+      this.quotaExhaustedCount,
+      this.networkErrorCount,
+      this.lastRateLimitAt,
+      this.openedAt,
+      this.nextRetryAt,
+      this.lastSuccessAt,
+      this.lastError,
+      new Date(this.nowFn()).toISOString(),
+    ];
+    const sql = `INSERT INTO provider_health
+       (provider, status, circuit_state, consecutive_failures, rate_limit_events, quota_exhausted_events, network_errors, last_rate_limit_at, opened_at, next_retry_at, last_success_at, last_error, updated_at)
+       VALUES ('gemini', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (provider) DO UPDATE SET
+         status = excluded.status,
+         circuit_state = excluded.circuit_state,
+         consecutive_failures = excluded.consecutive_failures,
+         rate_limit_events = excluded.rate_limit_events,
+         quota_exhausted_events = excluded.quota_exhausted_events,
+         network_errors = excluded.network_errors,
+         last_rate_limit_at = excluded.last_rate_limit_at,
+         opened_at = excluded.opened_at,
+         next_retry_at = excluded.next_retry_at,
+         last_success_at = excluded.last_success_at,
+         last_error = excluded.last_error,
+         updated_at = excluded.updated_at`;
+
+    const writePromise = this.db.run(sql, params).catch(() => {});
+    this._persistTail = this._persistTail.then(() => writePromise, () => writePromise);
   }
 
   _evaluateCircuitBeforeCall() {
@@ -624,7 +632,7 @@ export class GeminiClientManager {
   }
 }
 
-export const geminiClient = new GeminiClientManager({ db: defaultDb });
+export const geminiClient = new GeminiClientManager({ db: null });
 
 export async function callGeminiStructured(options) {
   return geminiClient.callStructured(options);

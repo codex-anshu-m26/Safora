@@ -74,7 +74,7 @@ function invokeRouter(router, { method, url, headers = {}, body = {} }) {
 test('NotificationService delivers via Resend API with idempotency key and prevents duplicate sends', async () => {
   const db = createDatabase(':memory:');
   const auth = new WorkspaceAuthService(db);
-  const { workspace } = auth.createWorkspace({ label: 'Resend Tester' });
+  const { workspace } = await auth.createWorkspace({ label: 'Resend Tester' });
 
   const notifier = new NotificationService(db);
   db.prepare(`UPDATE automation_settings SET email_notifications_enabled = 1 WHERE user_id = ?`).run(
@@ -154,7 +154,7 @@ test('NotificationService delivers via Resend API with idempotency key and preve
 test('NotificationService delivers via SMTP transport when configured and sendTestEmail rejects unconfigured cleanly', async () => {
   const db = createDatabase(':memory:');
   const auth = new WorkspaceAuthService(db);
-  const { workspace, workspaceToken } = auth.createWorkspace({ label: 'SMTP Tester' });
+  const { workspace, workspaceToken } = await auth.createWorkspace({ label: 'SMTP Tester' });
   const notifier = new NotificationService(db);
   const router = createAutomationRouter({ db, auth, notifier });
 
@@ -219,7 +219,7 @@ test('BackgroundJobWorker enforces role separation and distributed scheduler_loc
   const auth = new WorkspaceAuthService(db);
   const notifier = new NotificationService(db);
   const ingestion = new IngestionService(db, auth, notifier);
-  const { workspace } = auth.createWorkspace({ label: 'Scheduler Lock WS' });
+  const { workspace } = await auth.createWorkspace({ label: 'Scheduler Lock WS' });
 
   db.prepare(
     `UPDATE automation_settings SET monitoring_enabled = 1, schedule_interval_sec = 30 WHERE user_id = ?`
@@ -245,15 +245,15 @@ test('BackgroundJobWorker enforces role separation and distributed scheduler_loc
   });
 
   // Role isolation check
-  workerA.start({ role: 'worker' });
-  const healthA = workerA.getWorkerHealth();
+  await workerA.start({ role: 'worker' });
+  const healthA = await workerA.getWorkerHealth();
   assert.equal(healthA.role, 'worker');
   assert.equal(healthA.pollRunning, true);
   assert.equal(healthA.schedulerRunning, false);
   await workerA.stop(50);
 
-  workerB.start({ role: 'scheduler' });
-  const healthB = workerB.getWorkerHealth();
+  await workerB.start({ role: 'scheduler' });
+  const healthB = await workerB.getWorkerHealth();
   assert.equal(healthB.role, 'scheduler');
   assert.equal(healthB.pollRunning, false);
   assert.equal(healthB.schedulerRunning, true);
@@ -270,6 +270,6 @@ test('BackgroundJobWorker enforces role separation and distributed scheduler_loc
 
   // Expire lock manually and verify workerB takes over cleanly
   db.prepare(`UPDATE scheduler_locks SET expires_at = ?`).run('2020-01-01T00:00:00.000Z');
-  assert.equal(workerB.tryAcquireSchedulerLock(), true);
+  assert.equal(await workerB.tryAcquireSchedulerLock(), true);
   db.close();
 });

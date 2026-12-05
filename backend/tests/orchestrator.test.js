@@ -4,7 +4,12 @@ import { AnalysisOrchestrator } from '../src/orchestrator/orchestrator.js';
 import { executeRegisteredTool } from '../src/tools/toolRegistry.js';
 import { AnalyzeRequestSchema, preprocessMessage } from '../src/schemas/analysisSchemas.js';
 import { DeviceSyncService } from '../src/services/deviceSyncService.js';
+import { SqliteDatabase } from '../src/db/sqliteAdapter.js';
 import { createApp } from '../src/app.js';
+
+function createMemOrch() {
+  return new AnalysisOrchestrator({ db: new SqliteDatabase({ dbPath: ':memory:' }) });
+}
 
 const SUSPICIOUS_JOB_OFFER =
   'Congratulations! You have been selected for a work-from-home job. Earn ₹5,000 daily. Pay ₹799 registration fees today to secure your position. Limited vacancies. Send payment screenshot now.';
@@ -16,8 +21,8 @@ const AMBIGUOUS_MESSAGE =
   'Congratulations, your name has been shortlisted for the next stage. Please reply to confirm if you are still available this week.';
 
 test('Case A: Suspicious job offer executes all 3 agents and both tools with HIGH CONCERN', async () => {
-  const orch = new AnalysisOrchestrator();
-  const created = orch.createJob({ message: SUSPICIOUS_JOB_OFFER, demoMode: true });
+  const orch = createMemOrch();
+  const created = await orch.createJob({ message: SUSPICIOUS_JOB_OFFER, demoMode: true });
   const result = await orch.runJob(created.id, { mode: 'demo' });
 
   assert.equal(result.status, 'completed');
@@ -49,8 +54,8 @@ test('Case A: Suspicious job offer executes all 3 agents and both tools with HIG
 });
 
 test('Case B: Normal class announcement results in LOW CONCERN without false-positive high warnings', async () => {
-  const orch = new AnalysisOrchestrator();
-  const created = orch.createJob({ message: NORMAL_CLASS_MESSAGE, demoMode: true });
+  const orch = createMemOrch();
+  const created = await orch.createJob({ message: NORMAL_CLASS_MESSAGE, demoMode: true });
   const result = await orch.runJob(created.id, { mode: 'demo' });
 
   assert.equal(result.status, 'completed');
@@ -60,8 +65,8 @@ test('Case B: Normal class announcement results in LOW CONCERN without false-pos
 });
 
 test('Case C: Ambiguous selection message yields INCONCLUSIVE and notes missing context', async () => {
-  const orch = new AnalysisOrchestrator();
-  const created = orch.createJob({ message: AMBIGUOUS_MESSAGE, demoMode: true });
+  const orch = createMemOrch();
+  const created = await orch.createJob({ message: AMBIGUOUS_MESSAGE, demoMode: true });
   const result = await orch.runJob(created.id, { mode: 'demo' });
 
   assert.equal(result.status, 'completed');
@@ -71,8 +76,8 @@ test('Case C: Ambiguous selection message yields INCONCLUSIVE and notes missing 
 });
 
 test('Case D: Tool failure is recorded in traces and workflow handles it safely with partial flag', async () => {
-  const orch = new AnalysisOrchestrator();
-  const created = orch.createJob({
+  const orch = createMemOrch();
+  const created = await orch.createJob({
     message: SUSPICIOUS_JOB_OFFER,
     demoMode: true,
     simulateToolFailure: true,
@@ -98,8 +103,8 @@ test('Case D: Tool failure is recorded in traces and workflow handles it safely 
 });
 
 test('Case E: Guardian REQUEST_REVISION triggers return handoff, revision, and round 2 APPROVE', async () => {
-  const orch = new AnalysisOrchestrator();
-  const created = orch.createJob({ message: SUSPICIOUS_JOB_OFFER, demoMode: true });
+  const orch = createMemOrch();
+  const created = await orch.createJob({ message: SUSPICIOUS_JOB_OFFER, demoMode: true });
 
   let detectiveCalls = 0;
   let evidenceCalls = 0;
@@ -201,8 +206,8 @@ test('Case E: Guardian REQUEST_REVISION triggers return handoff, revision, and r
 });
 
 test('Bounded review rounds: stops safely after max 2 rounds if Guardian keeps requesting revision', async () => {
-  const orch = new AnalysisOrchestrator();
-  const created = orch.createJob({ message: AMBIGUOUS_MESSAGE, demoMode: true });
+  const orch = createMemOrch();
+  const created = await orch.createJob({ message: AMBIGUOUS_MESSAGE, demoMode: true });
 
   let guardianCalls = 0;
   const result = await orch.runJob(created.id, {
@@ -286,7 +291,7 @@ function invokeApp(app, { method = 'GET', url = '/', body = null, headers = {} }
 }
 
 test('Express API endpoints validate input, report health, and run sync demo analysis', async () => {
-  const app = createApp();
+  const app = createApp({ db: new SqliteDatabase({ dbPath: ':memory:' }) });
 
   const healthRes = await invokeApp(app, { method: 'GET', url: '/api/health' });
   assert.equal(healthRes.status, 200);
@@ -331,7 +336,7 @@ test('Express API endpoints validate input, report health, and run sync demo ana
 });
 
 test('Scan privacy & access control: UUIDs, per-scan tokens, missing/invalid/cross-scan rejection', async () => {
-  const app = createApp();
+  const app = createApp({ db: new SqliteDatabase({ dbPath: ':memory:' }) });
   const uuidV4Regex = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
   // Create Scan A and Scan B
@@ -441,8 +446,8 @@ test('Scan privacy & access control: UUIDs, per-scan tokens, missing/invalid/cro
 });
 
 test('Transient retry: bounded retry recovers from single transient agent failure', async () => {
-  const orch = new AnalysisOrchestrator();
-  const created = orch.createJob({ message: SUSPICIOUS_JOB_OFFER, demoMode: true });
+  const orch = createMemOrch();
+  const created = await orch.createJob({ message: SUSPICIOUS_JOB_OFFER, demoMode: true });
   let detectiveAttempts = 0;
 
   const result = await orch.runJob(created.id, {
@@ -494,8 +499,8 @@ test('Transient retry: bounded retry recovers from single transient agent failur
 });
 
 test('Non-transient error stops without retry and never fabricates missing agent output', async () => {
-  const orch = new AnalysisOrchestrator();
-  const created = orch.createJob({ message: SUSPICIOUS_JOB_OFFER, demoMode: true });
+  const orch = createMemOrch();
+  const created = await orch.createJob({ message: SUSPICIOUS_JOB_OFFER, demoMode: true });
   let evidenceAttempts = 0;
 
   const result = await orch.runJob(created.id, {
@@ -519,8 +524,8 @@ test('Non-transient error stops without retry and never fabricates missing agent
 });
 
 test('Detective failure falls back to deterministic tools without fabricating AI output', async () => {
-  const orch = new AnalysisOrchestrator();
-  const created = orch.createJob({ message: SUSPICIOUS_JOB_OFFER, demoMode: true });
+  const orch = createMemOrch();
+  const created = await orch.createJob({ message: SUSPICIOUS_JOB_OFFER, demoMode: true });
 
   const result = await orch.runJob(created.id, {
     mode: 'demo',
@@ -574,8 +579,9 @@ test('Input preprocessing and tool trace data minimization protect privacy', asy
 });
 
 test('Phase 2A: Companion device pairing, isolated claim, privacy redaction, live sync, and disconnect', async () => {
-  const syncService = new DeviceSyncService();
-  const app = createApp({ syncService, pairRateLimitMax: 20 });
+  const db = new SqliteDatabase({ dbPath: ':memory:' });
+  const syncService = new DeviceSyncService({ db });
+  const app = createApp({ db, syncService, pairRateLimitMax: 20 });
 
   // 1. Pair Device A and Device B
   const pairARes = await invokeApp(app, {
@@ -723,33 +729,40 @@ test('Phase 2A: Companion device pairing, isolated claim, privacy redaction, liv
 
 test('Phase 2A security: expired claim codes, pairing rate limits, and active-device eviction protection', async () => {
   // 1. Expired claim code rejected
-  const expiringService = new DeviceSyncService({ claimTtlMs: -10 });
-  const expPair = expiringService.createPairing({ deviceLabel: 'Expired' });
-  const expClaim = expiringService.claimPairing({
+  const expDb = new SqliteDatabase({ dbPath: ':memory:' });
+  const expiringService = new DeviceSyncService({ db: expDb, claimTtlMs: -10 });
+  const expPair = await expiringService.createPairing({ deviceLabel: 'Expired' });
+  const expClaim = await expiringService.claimPairing({
     deviceId: expPair.deviceId,
     claimCode: expPair.claimCode,
   });
   assert.equal(expClaim.ok, false);
 
   // 2. Active-device protection: full capacity of active devices cannot be evicted by new pairing
-  const capService = new DeviceSyncService({ maxDevices: 2 });
-  const d1 = capService.createPairing({ deviceLabel: 'Active 1' });
-  capService.claimPairing({ deviceId: d1.deviceId, claimCode: d1.claimCode });
-  const d2 = capService.createPairing({ deviceLabel: 'Active 2' });
-  capService.claimPairing({ deviceId: d2.deviceId, claimCode: d2.claimCode });
+  const capDb = new SqliteDatabase({ dbPath: ':memory:' });
+  const capService = new DeviceSyncService({ db: capDb, maxDevices: 2 });
+  const d1 = await capService.createPairing({ deviceLabel: 'Active 1' });
+  await capService.claimPairing({ deviceId: d1.deviceId, claimCode: d1.claimCode });
+  const d2 = await capService.createPairing({ deviceLabel: 'Active 2' });
+  await capService.claimPairing({ deviceId: d2.deviceId, claimCode: d2.claimCode });
 
-  const capApp = createApp({ syncService: capService, pairRateLimitMax: 10 });
+  const capApp = createApp({ db: capDb, syncService: capService, pairRateLimitMax: 10 });
   const overflowPair = await invokeApp(capApp, {
     method: 'POST',
     url: '/api/devices/pair',
     body: { deviceLabel: 'Attacker' },
   });
   assert.equal(overflowPair.status, 503);
-  assert.ok(capService.verifyToken(d1.deviceToken));
-  assert.ok(capService.verifyToken(d2.deviceToken));
+  assert.ok(await capService.verifyToken(d1.deviceToken));
+  assert.ok(await capService.verifyToken(d2.deviceToken));
 
   // 3. Dedicated pairing rate limit triggers 429 on excess pairing/claim requests
-  const rateApp = createApp({ syncService: new DeviceSyncService(), pairRateLimitMax: 2 });
+  const rateDb = new SqliteDatabase({ dbPath: ':memory:' });
+  const rateApp = createApp({
+    db: rateDb,
+    syncService: new DeviceSyncService({ db: rateDb }),
+    pairRateLimitMax: 2,
+  });
   const r1 = await invokeApp(rateApp, { method: 'POST', url: '/api/devices/pair', body: {} });
   const r2 = await invokeApp(rateApp, { method: 'POST', url: '/api/devices/pair', body: {} });
   const r3 = await invokeApp(rateApp, { method: 'POST', url: '/api/devices/pair', body: {} });
@@ -759,8 +772,9 @@ test('Phase 2A security: expired claim codes, pairing rate limits, and active-de
 });
 
 test('Phase 2A sync: unavailable 503 response and sync=true update device history cleanly', async () => {
-  const syncService = new DeviceSyncService();
-  const app = createApp({ syncService, pairRateLimitMax: 10 });
+  const db = new SqliteDatabase({ dbPath: ':memory:' });
+  const syncService = new DeviceSyncService({ db });
+  const app = createApp({ db, syncService, pairRateLimitMax: 10 });
   const pair = (await invokeApp(app, { method: 'POST', url: '/api/devices/pair', body: {} })).json();
 
   // Temporarily hide GEMINI_API_KEY in-process to verify unavailable 503 sync handling
@@ -774,7 +788,7 @@ test('Phase 2A sync: unavailable 503 response and sync=true update device histor
       body: { message: SUSPICIOUS_JOB_OFFER, demoMode: false, source: 'sms' },
     });
     assert.equal(unavailRes.status, 503);
-    const scans = syncService.listScans(pair.deviceToken).scans;
+    const scans = (await syncService.listScans(pair.deviceToken)).scans;
     assert.equal(scans.length, 1);
     assert.equal(scans[0].status, 'failed');
     assert.equal(scans[0].source, 'sms');

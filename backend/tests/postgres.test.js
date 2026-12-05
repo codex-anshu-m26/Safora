@@ -4,10 +4,21 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createDatabase } from '../src/db/database.js';
-import { POSTGRES_TABLE_ORDER } from '../src/db/postgresSchema.js';
+import { POSTGRES_MIGRATIONS, POSTGRES_TABLE_ORDER } from '../src/db/postgresSchema.js';
 import { convertPlaceholdersToPg, PostgresDatabase } from '../src/db/postgresAdapter.js';
 import { getDatabaseConfig, verifyDatabaseStartupGuard } from '../src/db/databaseConfig.js';
-import { migrateSqliteToPostgres } from '../scripts/migrate-sqlite-to-postgres.js';
+import {
+  formatSafeDestinationIdentity,
+  migrateSqliteToPostgres,
+  parseMigrationCliArgs,
+  resolveMigrationDestination,
+} from '../scripts/migrate-sqlite-to-postgres.js';
+import {
+  parseSchemaCliArgs,
+  resolveSchemaMigrationDestination,
+  runPostgresSchemaMigration,
+  validatePgRoleName,
+} from '../scripts/migrate-postgres-schema.js';
 
 /**
  * Lightweight SQLite-backed mock of node-postgres Pool so PostgreSQL schema,
@@ -89,7 +100,10 @@ test('PostgresDatabase migrations and startup readiness guard enforce empty DB s
   assert.ok(beforeMig.error || beforeMig.ready === false);
 
   const migResult = await pgDb.runMigrations();
-  assert.deepEqual(migResult.applied, ['001_initial_safora_schema', '002_scheduler_locks_and_indexes']);
+  assert.deepEqual(
+    migResult.applied,
+    POSTGRES_MIGRATIONS.map((m) => m.id)
+  );
 
   // Idempotent second run applies nothing
   const secondMig = await pgDb.runMigrations();
@@ -219,7 +233,25 @@ test('SQLite-to-PostgreSQL migration preserves source SQLite non-destructively a
   assert.equal(dry.sourceCounts.workspaces, 1);
   assert.equal(dry.sourceCounts.investigations, 1);
 
-  // Actual non-destructive import into empty mock Postgres target
+  // Dry run with staging target returns safe redacted identity without connecting or writing
+  const stagingEnv = {
+    TEST_DATABASE_URL: 'postgresql://staging_user:supersecret@staging.example.neon.tech:5432/safora_stage?sslmode=require',
+    DATABASE_URL: 'postgresql://prod_user:prodsecret@prod.example.neon.tech:5432/safora_prod?sslmode=require',
+  };
+  const dryStaging = await migrateSqliteToPostgres({
+    sqlitePath: dbPath,
+    dryRun: true,
+    target: 'staging',
+    env: stagingEnv,
+  });
+  assert.equal(dryStaging.ok, true);
+  assert.equal(dryStaging.destinationIdentity.target, 'staging');
+  assert.equal(dryStaging.destinationIdentity.host, 'staging.example.neon.tech');
+  assert.equal(dryStaging.destinationIdentity.database, 'safora_stage');
+  assert.equal(JSON.stringify(dryStaging).includes('supersecret'), false);
+  assert.equal(JSON.stringify(dryStaging).includes('prodsecret'), false);
+
+  // Actual non-destructive import into empty mock Postgres target (requires confirm: true)
   const targetSqlite = createDatabase(':memory:');
   for (const t of [...POSTGRES_TABLE_ORDER].reverse()) {
     targetSqlite.exec(`DROP TABLE IF EXISTS ${t}`);
@@ -227,13 +259,35 @@ test('SQLite-to-PostgreSQL migration preserves source SQLite non-destructively a
   targetSqlite.exec(`DROP TABLE IF EXISTS schema_migrations`);
   const targetPg = new PostgresDatabase({ pool: createSqliteBackedPgPool(targetSqlite) });
 
-  const report = await migrateSqliteToPostgres({ sqlitePath: dbPath, pgDb: targetPg, dryRun: false });
+  await assert.rejects(
+    () => migrateSqliteToPostgres({ sqlitePath: dbPath, pgDb: targetPg, dryRun: false }),
+    /explicit confirmation is required/
+  );
+
+  const report = await migrateSqliteToPostgres({
+    sqlitePath: dbPath,
+    pgDb: targetPg,
+    dryRun: false,
+    confirm: true,
+  });
   assert.equal(report.ok, true);
   assert.deepEqual(report.countMismatches, []);
   assert.equal(report.targetCounts.workspaces, 1);
   assert.equal(report.targetCounts.investigations, 1);
   assert.equal(report.targetCounts.policy_decisions, 1);
   assert.equal(report.orphanChecks.policyWithoutInvestigation, 0);
+
+  // Verify migration refuses to run if destination already contains existing application data
+  await assert.rejects(
+    () =>
+      migrateSqliteToPostgres({
+        sqlitePath: dbPath,
+        pgDb: targetPg,
+        dryRun: false,
+        confirm: true,
+      }),
+    /already contains existing application data \(workspaces=1/
+  );
 
   // Verify sqlite_import_verified marker makes target Postgres pass startup readiness
   const readiness = await targetPg.verifyMigrationReadiness({ allowEmpty: false });
@@ -247,12 +301,189 @@ test('SQLite-to-PostgreSQL migration preserves source SQLite non-destructively a
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('Migration destination selection enforces explicit targets, no fallback, and production protection', async () => {
+  const stagingOnlyEnv = {
+    TEST_DATABASE_URL: 'postgresql://stg_user:stg_pass@ep-staging.neon.tech:5432/safora_staging?sslmode=verify-full',
+  };
+  const prodOnlyEnv = {
+    DATABASE_URL: 'postgresql://prd_user:prd_pass@ep-prod.neon.tech:5432/safora_prod?sslmode=verify-full',
+  };
+  const bothEnv = { ...stagingOnlyEnv, ...prodOnlyEnv };
+
+  // Staging resolves TEST_DATABASE_URL strictly
+  const stg = resolveMigrationDestination({ target: 'staging', env: bothEnv });
+  assert.equal(stg.target, 'staging');
+  assert.equal(stg.envVar, 'TEST_DATABASE_URL');
+  assert.equal(stg.identity.host, 'ep-staging.neon.tech');
+  assert.equal(stg.identity.database, 'safora_staging');
+  assert.equal(JSON.stringify(stg.identity).includes('stg_pass'), false);
+
+  // Missing TEST_DATABASE_URL MUST fail even when DATABASE_URL is configured (never fall back)
+  assert.throws(
+    () => resolveMigrationDestination({ target: 'staging', env: prodOnlyEnv }),
+    /Refusing to fall back to DATABASE_URL/
+  );
+
+  // Missing DATABASE_URL for production MUST fail even when TEST_DATABASE_URL is configured
+  assert.throws(
+    () => resolveMigrationDestination({ target: 'production', env: stagingOnlyEnv }),
+    /Refusing to fall back to TEST_DATABASE_URL/
+  );
+
+  // Omitted or invalid target throws explicitly
+  assert.throws(
+    () => resolveMigrationDestination({ target: '', env: bothEnv }),
+    /Explicit migration target is required/
+  );
+  assert.throws(
+    () => resolveMigrationDestination({ target: 'local', env: bothEnv }),
+    /Explicit migration target is required/
+  );
+
+  // Production protection: identical URL or same host/database blocked for staging target
+  assert.throws(
+    () =>
+      resolveMigrationDestination({
+        target: 'staging',
+        env: {
+          TEST_DATABASE_URL: prodOnlyEnv.DATABASE_URL,
+          DATABASE_URL: prodOnlyEnv.DATABASE_URL,
+        },
+      }),
+    /Production protection blocked staging migration/
+  );
+  assert.throws(
+    () =>
+      resolveMigrationDestination({
+        target: 'staging',
+        env: {
+          TEST_DATABASE_URL: 'postgresql://other:pw@ep-prod.neon.tech:5432/safora_prod',
+          DATABASE_URL: prodOnlyEnv.DATABASE_URL,
+        },
+      }),
+    /same host and database/
+  );
+
+  // Credentials are stripped in identity formatter and invalid URLs never echo raw secrets
+  const id = formatSafeDestinationIdentity(
+    'postgresql://user:secret_token_99@db.example.com:5432/neondb?sslmode=require',
+    'staging',
+    'TEST_DATABASE_URL'
+  );
+  assert.equal(id.credentialsRedacted, true);
+  assert.equal(JSON.stringify(id).includes('secret_token_99'), false);
+  assert.throws(
+    () => formatSafeDestinationIdentity('not-a-url-secret-123', 'staging', 'TEST_DATABASE_URL'),
+    (err) => err instanceof Error && !err.message.includes('secret-123')
+  );
+
+  // Real import requires target, confirm, and extra confirmProduction for production
+  await assert.rejects(
+    () =>
+      migrateSqliteToPostgres({
+        sqlitePath: ':memory:',
+        dryRun: false,
+        target: null,
+        confirm: true,
+        env: bothEnv,
+      }),
+    /Explicit migration target is required/
+  );
+  await assert.rejects(
+    () =>
+      migrateSqliteToPostgres({
+        sqlitePath: ':memory:',
+        dryRun: false,
+        target: 'production',
+        confirm: true,
+        confirmProduction: false,
+        env: bothEnv,
+      }),
+    /Production migration requires extra explicit confirmation/
+  );
+
+  // CLI argument parsing handles staging/production flags accurately
+  assert.deepEqual(parseMigrationCliArgs(['--target=staging', '--dry-run']), {
+    dryRun: true,
+    confirm: false,
+    confirmProduction: false,
+    target: 'staging',
+  });
+  assert.deepEqual(parseMigrationCliArgs(['--target', 'staging', '--confirm']), {
+    dryRun: false,
+    confirm: true,
+    confirmProduction: false,
+    target: 'staging',
+  });
+});
+
 test('getDatabaseConfig defaults to sqlite safely', () => {
   const prevDriver = process.env.DB_DRIVER;
   delete process.env.DB_DRIVER;
   const cfg = getDatabaseConfig();
   assert.equal(cfg.driver, 'sqlite');
   if (prevDriver !== undefined) process.env.DB_DRIVER = prevDriver;
+});
+
+test('Schema-only PostgreSQL migration supports empty database, direct URL resolution, and safe role validation', async () => {
+  assert.equal(validatePgRoleName('safora_runtime'), 'safora_runtime');
+  assert.throws(() => validatePgRoleName('safora_runtime; DROP TABLE workspaces;'), /Invalid PostgreSQL role/);
+  assert.throws(() => validatePgRoleName('BadUpperRole'), /Invalid PostgreSQL role/);
+
+  const prodDest = resolveSchemaMigrationDestination({
+    target: 'production',
+    env: {
+      MIGRATION_DATABASE_URL: 'postgresql://neondb_owner:owner_pw@ep-prod.neon.tech:5432/safora_prod?sslmode=require',
+      DATABASE_URL: 'postgresql://safora_runtime:app_pw@ep-prod-pooler.neon.tech:5432/neondb?sslmode=require',
+    },
+  });
+  assert.equal(prodDest.envVar, 'MIGRATION_DATABASE_URL');
+  assert.equal(prodDest.isPooler, false);
+  assert.equal(JSON.stringify(prodDest.identity).includes('owner_pw'), false);
+
+  assert.throws(
+    () =>
+      resolveSchemaMigrationDestination({
+        target: 'staging',
+        env: {
+          TEST_DATABASE_URL: 'postgresql://u:p@ep-prod.neon.tech:5432/safora_prod?sslmode=require',
+          MIGRATION_DATABASE_URL: 'postgresql://owner:p@ep-prod.neon.tech:5432/safora_prod?sslmode=require',
+        },
+      }),
+    /Production protection blocked/
+  );
+
+  assert.deepEqual(
+    parseSchemaCliArgs(['--target=production', '--confirm', '--confirm-production', '--grant-app-role=safora_runtime']),
+    {
+      dryRun: false,
+      confirm: true,
+      confirmProduction: true,
+      target: 'production',
+      grantAppRole: 'safora_runtime',
+    }
+  );
+
+  // Empty PostgreSQL mock target initializes cleanly with migrations 001–003
+  const emptySqlite = createDatabase(':memory:');
+  for (const t of [...POSTGRES_TABLE_ORDER].reverse()) {
+    emptySqlite.exec(`DROP TABLE IF EXISTS ${t}`);
+  }
+  emptySqlite.exec(`DROP TABLE IF EXISTS schema_migrations`);
+  const emptyPg = new PostgresDatabase({ pool: createSqliteBackedPgPool(emptySqlite) });
+
+  try {
+    const res = await runPostgresSchemaMigration({
+      pgDb: emptyPg,
+      confirm: true,
+    });
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.appliedInThisRun, POSTGRES_MIGRATIONS.map((m) => m.id));
+    assert.equal(res.integrity.ok, true);
+    assert.equal(Object.keys(res.integrity.counts).length, POSTGRES_TABLE_ORDER.length);
+  } finally {
+    emptySqlite.close();
+  }
 });
 
 test('Live PostgreSQL integration check (runs when TEST_DATABASE_URL is configured)', async (t) => {

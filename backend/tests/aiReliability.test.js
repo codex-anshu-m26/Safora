@@ -104,7 +104,7 @@ function createTestEnv(geminiOpts = {}, workerOpts = {}) {
   const ingestion = new IngestionService(db, auth, notifier);
   const executor = new ResponseExecutor(db, auth, notifier);
   const maintenance = new DbMaintenanceService(db);
-  const orch = new AnalysisOrchestrator();
+  const orch = new AnalysisOrchestrator({ db });
   const gemini = new GeminiClientManager({ db, ...geminiOpts });
   const worker = new BackgroundJobWorker({
     db,
@@ -245,6 +245,7 @@ test('Phase 3: Quota exhaustion opens circuit breaker, blocks calls until recove
     assert.equal(client.getStatus().providerStatus, 'healthy');
 
     // Verify telemetry persisted to SQLite provider_health table
+    await client.flushPersistence();
     const persisted = db.prepare(`SELECT * FROM provider_health WHERE provider = 'gemini'`).get();
     assert.equal(persisted.circuit_state, 'closed');
     assert.equal(persisted.quota_exhausted_events, 1);
@@ -402,8 +403,8 @@ test('Phase 3: Investigation checkpoint recovery preserves Detective output acro
       { maxConcurrentInvestigations: 2 }
     );
 
-    const { workspace } = env.auth.createWorkspace({ label: 'Checkpoint Recovery WS' });
-    const suspIng = env.ingestion.ingestEvent(workspace.id, {
+    const { workspace } = await env.auth.createWorkspace({ label: 'Checkpoint Recovery WS' });
+    const suspIng = await env.ingestion.ingestEvent(workspace.id, {
       eventType: 'text',
       content: 'Congratulations! Pay ₹799 registration fees today and Share OTP 491204 immediately.',
       demoMode: false,
@@ -424,7 +425,7 @@ test('Phase 3: Investigation checkpoint recovery preserves Detective output acro
     assert.equal(cp.agents.detective.status, 'completed');
 
     // While circuit is OPEN: non-AI benign event still processes cleanly via deterministic pre-filter!
-    const benignIng = env.ingestion.ingestEvent(workspace.id, {
+    const benignIng = await env.ingestion.ingestEvent(workspace.id, {
       eventType: 'text',
       content: 'Lunch meeting moved to 1 PM in the cafeteria.',
       demoMode: false,
@@ -438,7 +439,7 @@ test('Phase 3: Investigation checkpoint recovery preserves Detective output acro
     failEvidenceWithQuota = false;
     const restartedWorker = new BackgroundJobWorker({
       db: env.db,
-      orch: new AnalysisOrchestrator(),
+      orch: new AnalysisOrchestrator({ db: env.db }),
       executor: env.executor,
       notifier: env.notifier,
       auth: env.auth,
@@ -499,13 +500,13 @@ test('Phase 3: Persistent provider outage falls back safely to incomplete INCONC
       { maxConcurrentInvestigations: 2 }
     );
 
-    const { workspace } = env.auth.createWorkspace({ label: 'Fallback Approval Lock WS' });
+    const { workspace } = await env.auth.createWorkspace({ label: 'Fallback Approval Lock WS' });
     // Even if user disabled requireApprovalSensitive, incomplete AI fallback MUST lock sensitive actions!
     env.db
       .prepare(`UPDATE automation_settings SET require_approval_sensitive = 0 WHERE user_id = ?`)
       .run(workspace.id);
 
-    const ing = env.ingestion.ingestEvent(workspace.id, {
+    const ing = await env.ingestion.ingestEvent(workspace.id, {
       eventType: 'text',
       content: 'Urgent! Share OTP 991204 and pay ₹799 registration fees today.',
       demoMode: false,
@@ -534,11 +535,11 @@ test('Phase 3: Persistent provider outage falls back safely to incomplete INCONC
     assert.ok(pendingApprovals.every((a) => a.status === 'pending'));
 
     // Provider degraded notification created
-    const notifs = env.notifier.list(workspace.id).notifications;
+    const notifs = (await env.notifier.list(workspace.id)).notifications;
     assert.ok(notifs.some((n) => n.type === 'provider_degraded'));
 
     // Metrics reflect incomplete investigation & agent failures
-    const metrics = env.maintenance.getMetrics(workspace.id, env.gemini);
+    const metrics = await env.maintenance.getMetrics(workspace.id, env.gemini);
     assert.equal(metrics.incompleteInvestigations, 1);
     assert.ok(metrics.agentStats.detective.failed >= 1);
     env.db.close();
@@ -553,14 +554,14 @@ test('Phase 3: Worker enforces configurable maximum concurrent investigations li
   process.env.GEMINI_API_KEY = 'test-mock-key';
   try {
     const env = createTestEnv({ minDelayMs: 0 }, { maxConcurrentInvestigations: 1, maxConcurrentPerUser: 5 });
-    const { workspace } = env.auth.createWorkspace({ label: 'Concurrency Cap WS' });
+    const { workspace } = await env.auth.createWorkspace({ label: 'Concurrency Cap WS' });
 
-    env.ingestion.ingestEvent(workspace.id, {
+    await env.ingestion.ingestEvent(workspace.id, {
       eventType: 'text',
       content: 'Pay ₹799 now message one.',
       demoMode: true,
     });
-    env.ingestion.ingestEvent(workspace.id, {
+    await env.ingestion.ingestEvent(workspace.id, {
       eventType: 'text',
       content: 'Pay ₹799 now message two.',
       demoMode: true,
@@ -593,8 +594,8 @@ test('Phase 3 regression: Orchestrator skips immediate agent retry when circuit 
         return makeGeminiErrorResponse(503, { error: { message: 'Service Unavailable' } });
       },
     });
-    const orch = new AnalysisOrchestrator();
-    const created = orch.createJob({
+    const orch = new AnalysisOrchestrator({ db: createDatabase(':memory:') });
+    const created = await orch.createJob({
       message: 'Urgent! Share OTP 112233 and pay ₹500 today.',
       demoMode: false,
     });
@@ -633,7 +634,7 @@ test('Phase 3 regression: Repeated circuit deferrals pause without burning attem
       { maxConcurrentInvestigations: 2, maxCircuitDeferrals: 2 }
     );
 
-    const { workspace } = env.auth.createWorkspace({ label: 'Circuit Deferral Exhaustion WS' });
+    const { workspace } = await env.auth.createWorkspace({ label: 'Circuit Deferral Exhaustion WS' });
     // Pre-open the circuit breaker (simulating an ongoing provider outage)
     await assert.rejects(() =>
       env.gemini.callStructured({
@@ -645,7 +646,7 @@ test('Phase 3 regression: Repeated circuit deferrals pause without burning attem
     );
     assert.equal(env.gemini.getStatus().circuitState, 'open');
 
-    const ing = env.ingestion.ingestEvent(workspace.id, {
+    const ing = await env.ingestion.ingestEvent(workspace.id, {
       eventType: 'text',
       content: 'Urgent! Pay ₹799 fee today and share OTP 445566.',
       demoMode: false,

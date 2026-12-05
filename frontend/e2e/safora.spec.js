@@ -139,13 +139,32 @@ test.describe('SAFORA E2E Verification Suite', () => {
     }
 
     const textarea = page.locator('textarea').first();
-    await textarea.fill('URGENT SECURITY NOTICE: Click https://example.org/reset-pin to avoid suspension.');
+    await textarea.fill('URGENT: Pay ₹799 registration fees and share OTP 554433 at https://example.org/reset-pin immediately.');
     await page.getByRole('button', { name: /Ingest & Queue Investigation/i }).click();
     await expect(page.locator('body')).toContainText(/queued|ingested|duplicate|investigation/i, {
       timeout: 15_000,
     });
 
-    // Automation Control Center: Send Test Email handles unconfigured safely
+    // Wait briefly cleanly or inspect Automation Actions & Approvals page for approved/pending action workflow
+    await page.goto('/actions', { waitUntil: 'domcontentloaded' });
+    await expect(page.locator('body')).toContainText(/Automated Actions/i, { timeout: 15_000 });
+    await expect(page.locator('body')).toContainText(/Pending User Approvals/i, { timeout: 15_000 });
+    const approveBtn = page.getByRole('button', { name: /Approve & Execute/i }).first();
+    if (await approveBtn.isVisible({ timeout: 10_000 }).catch(() => false)) {
+      await approveBtn.click();
+      await expect(page.locator('body')).toContainText(/approved and executed/i, { timeout: 10_000 });
+    }
+
+    // Notifications center drawer opens and renders cleanly
+    const notifBtn = page.getByRole('button', { name: /Toggle notification center|Notifications/i }).first();
+    if (await notifBtn.isVisible().catch(() => false)) {
+      await notifBtn.click();
+      await expect(page.locator('body')).toContainText(/Notifications \(/i, { timeout: 10_000 });
+      const closeNotif = page.getByRole('button', { name: /Close notifications/i });
+      if (await closeNotif.isVisible().catch(() => false)) await closeNotif.click();
+    }
+
+    // Automation Control Center: Send Test Email handles unconfigured safely & delivery history panel renders
     await page.goto('/automation', { waitUntil: 'domcontentloaded' });
     await expect(page.locator('body')).toContainText(/Notification Delivery Status/i, { timeout: 15_000 });
     await expect(page.locator('body')).toContainText(/Email Provider:/i);
@@ -156,9 +175,24 @@ test.describe('SAFORA E2E Verification Suite', () => {
     );
     await saveShot(page, testInfo, 'automation-control');
 
-    // Settings page renders workspace & retention controls
+    // Settings page renders workspace & retention controls and persists workspace ID across reload
     await page.goto('/settings', { waitUntil: 'domcontentloaded' });
     await expect(page.locator('body')).toContainText(/Retention/i);
+    const wsIdCode = page.locator('code').first();
+    await expect(wsIdCode).toHaveText(/^[0-9a-f-]{36}$/i, { timeout: 15_000 });
+    const wsIdBefore = await wsIdCode.textContent();
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect(wsIdCode).toHaveText(wsIdBefore, { timeout: 15_000 });
+
+    // Integrations page persists newly paired device across reload & disconnects cleanly
+    await page.goto('/integrations', { waitUntil: 'domcontentloaded' });
+    await expect(page.locator('body')).toContainText(/Connected Integrations/i);
+    await page.getByRole('button', { name: /Generate Pairing Code/i }).click();
+    await expect(page.locator('body')).toContainText(/One-Time Claim Code/i, { timeout: 10_000 });
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect(page.locator('body')).toContainText(/1 persistent/i, { timeout: 15_000 });
+    await page.getByRole('button', { name: /Disconnect Pairing/i }).click();
+    await expect(page.locator('body')).toContainText(/0 persistent/i, { timeout: 10_000 });
   });
 
   test('Live Vercel production deployment check (when PLAYWRIGHT_LIVE_URL is provided)', async ({

@@ -30,6 +30,8 @@ export function convertPlaceholdersToPg(sql) {
 
 export class PostgresDatabase {
   constructor({ connectionString = process.env.DATABASE_URL, pool = null } = {}) {
+    this.driver = 'postgres';
+    this._closed = false;
     if (pool) {
       this.pool = pool;
     } else {
@@ -43,8 +45,16 @@ export class PostgresDatabase {
         connectionString,
         max: Number(process.env.PG_POOL_MAX || 10),
         idleTimeoutMillis: 30000,
-        connectionTimeoutMillis: 10000,
+        connectionTimeoutMillis: Number(process.env.PG_CONNECT_TIMEOUT_MS || 20000),
         ...(needsSsl ? { ssl: { rejectUnauthorized: process.env.PG_SSL_REJECT_UNAUTHORIZED !== 'false' } } : {}),
+      });
+    }
+    if (typeof this.pool?.on === 'function') {
+      this.pool.on('error', (err) => {
+        console.warn(
+          '[SAFORA][pg-pool] Idle database client error:',
+          err?.message || 'connection recycled'
+        );
       });
     }
   }
@@ -220,6 +230,8 @@ export class PostgresDatabase {
   }
 
   async close() {
+    if (this._closed) return;
+    this._closed = true;
     await this.pool.end();
   }
 }
